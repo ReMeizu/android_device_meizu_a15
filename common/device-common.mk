@@ -33,10 +33,10 @@ PRODUCT_PACKAGES += \
     android.hardware.health-service.example_recovery \
     android.hardware.lights-service.example \
     android.hardware.power-service.example \
-    android.hardware.thermal-service.example \
+    com.android.hardware.thermal \
     android.hardware.usb-service.example \
     android.hardware.vibrator-service.example \
-    android.hardware.gatekeeper-service.nonsecure \
+    com.android.hardware.gatekeeper.nonsecure \
     android.hardware.security.keymint-service.nonsecure
 
 # Standard AOSP Wi-Fi / Bluetooth / Audio utilities
