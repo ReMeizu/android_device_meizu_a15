@@ -3,6 +3,7 @@
 
 PRODUCT_SHIPPING_API_LEVEL := 34
 PRODUCT_ENFORCE_VINTF_MANIFEST := true
+PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := false
 PRODUCT_USE_DYNAMIC_PARTITIONS := false
 
 # Open-source ReMeizu HALs & daemons (from open-mtk-hal mainline-6.18-full)
@@ -35,7 +36,8 @@ PRODUCT_PACKAGES += \
     android.hardware.thermal-service.example \
     android.hardware.usb-service.example \
     android.hardware.vibrator-service.example \
-    android.hardware.gatekeeper-service.nonsecure
+    android.hardware.gatekeeper-service.nonsecure \
+    android.hardware.security.keymint-service.nonsecure
 
 # Standard AOSP Wi-Fi / Bluetooth / Audio utilities
 PRODUCT_PACKAGES += \

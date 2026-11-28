@@ -16,10 +16,6 @@ TARGET_2ND_CPU_ABI2 :=
 TARGET_2ND_CPU_VARIANT :=
 TARGET_2ND_CPU_VARIANT_RUNTIME :=
 
-TARGET_USES_64_BIT_BINDER := true
-TARGET_SUPPORTS_64_BIT_APPS := true
-TARGET_SUPPORTS_32_BIT_APPS := false
-
 # Bootloader / Platform
 TARGET_NO_BOOTLOADER := true
 TARGET_BOOTLOADER_BOARD_NAME := remeizu_mainline618
@@ -66,7 +62,6 @@ BOARD_WLAN_DEVICE := generic
 
 # VINTF (Mainline 6.18 kernel + AIDL HALs)
 DEVICE_MANIFEST_FILE += device/meizu/common/vintf/manifest.xml
-PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := false
 
 # SELinux (clean Android 15 vendor policy)
 BOARD_VENDOR_SEPOLICY_DIRS += device/meizu/common/sepolicy
