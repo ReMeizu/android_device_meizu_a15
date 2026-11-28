@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+# Init rules for ReMeizu Linux 6.18 open-source daemons
+
+on early-init
+    mount debugfs debugfs /sys/kernel/debug
+    chmod 0755 /sys/kernel/debug
+
+on fs
+    mount_all /vendor/etc/fstab.remeizu --early
+
+on late-fs
+    mount_all /vendor/etc/fstab.remeizu --late
+
+on post-fs-data
+    mkdir /data/vendor/remeizu 0770 system system
+    mkdir /data/vendor/wifi 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+
+on boot
+    start remeizu_connsys_init
+    start remeizu_ccci_fsd
+
+service remeizu_connsys_init /vendor/bin/remeizu_connsys_init -1
+    class main
+    user root
+    group root system
+    capabilities NET_ADMIN NET_RAW
+    oneshot
+    disabled
+
+service remeizu_ccci_fsd /vendor/bin/remeizu_ccci_fsd -m 0
+    class main
+    user root
+    group root system radio
+    disabled

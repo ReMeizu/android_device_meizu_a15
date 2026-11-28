@@ -1,0 +1,2 @@
+type remeizu_connsys_device, dev_type;
+type remeizu_ccci_device, dev_type;

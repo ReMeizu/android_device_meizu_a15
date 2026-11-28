@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+// Open-Source Reverse-Engineered MediaTek HALs & Daemons for ReMeizu (Android 15 / Linux 6.18)
+
+cc_defaults {
+    name: "remeizu_open_hal_defaults",
+    vendor: true,
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-O2",
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+        "-Wno-missing-field-initializers",
+    ],
+}
+
+cc_binary {
+    name: "remeizu_connsys_init",
+    defaults: ["remeizu_open_hal_defaults"],
+    srcs: ["remeizu_connsys_init.c"],
+}
+
+cc_binary {
+    name: "remeizu_ccci_fsd",
+    defaults: ["remeizu_open_hal_defaults"],
+    srcs: ["remeizu_ccci_fsd.c"],
+}
+
+cc_library_shared {
+    name: "audio.primary.remeizu_open",
+    defaults: ["remeizu_open_hal_defaults"],
+    relative_install_path: "hw",
+    srcs: ["audio_hw_remeizu_open.c"],
+}
+
+cc_library_shared {
+    name: "libremeizu_at_ril",
+    defaults: ["remeizu_open_hal_defaults"],
+    srcs: [
+        "remeizu_at_ril.c",
+        "remeizu_at_engine.c",
+        "remeizu_at_modem.c",
+        "remeizu_ril_data.c",
+        "remeizu_ril_sms.c",
+    ],
+    shared_libs: ["liblog"],
+}
+
+cc_library_shared {
+    name: "camera.remeizu_open",
+    defaults: ["remeizu_open_hal_defaults"],
+    relative_install_path: "hw",
+    srcs: ["camera_v4l2_remeizu.c"],
+}
+
+cc_library_shared {
+    name: "sensors.remeizu_open",
+    defaults: ["remeizu_open_hal_defaults"],
+    relative_install_path: "hw",
+    srcs: ["sensors_iio_remeizu.c"],
+}
+
+cc_library_shared {
+    name: "gps.remeizu_open",
+    defaults: ["remeizu_open_hal_defaults"],
+    relative_install_path: "hw",
+    srcs: ["gnss_stp_remeizu.c"],
+}
+
+cc_library_shared {
+    name: "lights.remeizu_open",
+    defaults: ["remeizu_open_hal_defaults"],
+    relative_install_path: "hw",
+    srcs: ["lights_vibrator_thermal_remeizu.c"],
+    cflags: ["-DREMEIZU_HAL_LIGHTS"],
+}
+
+cc_library_shared {
+    name: "vibrator.remeizu_open",
+    defaults: ["remeizu_open_hal_defaults"],
+    relative_install_path: "hw",
+    srcs: ["lights_vibrator_thermal_remeizu.c"],
+    cflags: ["-DREMEIZU_HAL_VIBRATOR"],
+}
+
+cc_library_shared {
+    name: "thermal.remeizu_open",
+    defaults: ["remeizu_open_hal_defaults"],
+    relative_install_path: "hw",
+    srcs: ["lights_vibrator_thermal_remeizu.c"],
+    cflags: ["-DREMEIZU_HAL_THERMAL"],
+}

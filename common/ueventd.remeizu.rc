@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Ueventd permissions for ReMeizu Linux 6.18 kernel nodes
+
+/dev/dri/card0      0660   root   graphics
+/dev/dri/renderD128 0660   root   graphics
+
+/dev/wmtdetect      0660   root   system
+/dev/stpwmt         0660   root   system
+/dev/stpbt          0660   root   system
+/dev/stpgps         0660   system system
+/dev/wmtWifi        0660   root   system
+/dev/gps            0660   system system
+
+/dev/ccci_fs        0660   radio  radio
+/dev/ccci2_fs       0660   radio  radio
+/dev/ccci_md0       0660   radio  radio
+/dev/ttyC0          0660   radio  radio
+/dev/ccci0          0660   radio  radio
+/dev/ccmni0         0660   radio  radio
+/dev/ccmni1         0660   radio  radio
+/dev/ccmni2         0660   radio  radio
+/dev/ccmni3         0660   radio  radio
+
+/dev/snd/controlC0  0660   system audio
+/dev/snd/pcmC0D*    0660   system audio
+
+/dev/video*         0660   system camera
+/dev/media*         0660   system camera
+/dev/iio:device*    0660   system system
+/dev/input/event*   0660   system input

@@ -1,0 +1,12 @@
+/vendor/bin/remeizu_connsys_init  u:object_r:remeizu_connsys_init_exec:s0
+/vendor/bin/remeizu_ccci_fsd      u:object_r:remeizu_ccci_fsd_exec:s0
+/dev/wmtdetect                    u:object_r:remeizu_connsys_device:s0
+/dev/stpwmt                       u:object_r:remeizu_connsys_device:s0
+/dev/stpbt                        u:object_r:remeizu_connsys_device:s0
+/dev/stpgps                       u:object_r:remeizu_connsys_device:s0
+/dev/wmtWifi                      u:object_r:remeizu_connsys_device:s0
+/dev/ccci_fs                      u:object_r:remeizu_ccci_device:s0
+/dev/ccci2_fs                     u:object_r:remeizu_ccci_device:s0
+/dev/ccci_md0                     u:object_r:remeizu_ccci_device:s0
+/dev/ccci0                        u:object_r:remeizu_ccci_device:s0
+/dev/ttyC0                        u:object_r:remeizu_ccci_device:s0

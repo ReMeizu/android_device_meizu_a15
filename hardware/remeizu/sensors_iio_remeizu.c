@@ -1,0 +1,885 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * sensors_iio_remeizu.c - Open-Source Linux IIO Sensors HAL (sensors.remeizu_open.so)
+ *
+ * Clean-room open-source Linux 6.18 IIO Sensors HAL implementing Android
+ * sensors_module_t / sensors_poll_device_1_t v1.3:
+ *   - Scans /sys/bus/iio/devices/iio:device* for accelerometer, gyroscope,
+ *     magnetometer, ambient light, and proximity channels
+ *   - Applies scale, offset, mount_matrix, and SI unit conversions (m/s^2,
+ *     rad/s, uT, lux, cm)
+ *   - Runs a dedicated polling/trigger worker thread feeding a lock-protected
+ *     event ring with full batch() and flush() (META_DATA_FLUSH_COMPLETE) support
+ */
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "remeizu_hal_abi.h"
+
+#define REMEIZU_IIO_MATH_IMPL
+#include "sensors_iio_math.h"
+
+/* ============================================================================
+ * Minimal self-contained Android Sensors HAL v1.3 ABI
+ * (binary-compatible with hardware/sensors.h & hardware/sensors-base.h)
+ * ============================================================================ */
+#define SENSORS_HARDWARE_MODULE_ID       "sensors"
+#define SENSORS_HARDWARE_POLL            "poll"
+#define SENSORS_HEADER_VERSION           1
+#define SENSORS_MODULE_API_VERSION_0_1   HARDWARE_MODULE_API_VERSION(0, 1)
+#define SENSORS_DEVICE_API_VERSION_1_3   HARDWARE_DEVICE_API_VERSION_2(1, 3, SENSORS_HEADER_VERSION)
+
+#define SENSOR_HAL_NORMAL_MODE           0U
+#define SENSOR_HAL_DATA_INJECTION_MODE   1U
+
+#define SENSORS_BATCH_DRY_RUN            0x00000001
+#define META_DATA_FLUSH_COMPLETE         1
+
+#define SENSOR_FLAG_WAKE_UP              1U
+#define SENSOR_FLAG_CONTINUOUS_MODE      0U
+#define SENSOR_FLAG_ON_CHANGE_MODE       2U
+
+#define SENSOR_STATUS_ACCURACY_HIGH      3
+
+#define SENSOR_STRING_TYPE_ACCELEROMETER   "android.sensor.accelerometer"
+#define SENSOR_STRING_TYPE_MAGNETIC_FIELD  "android.sensor.magnetic_field"
+#define SENSOR_STRING_TYPE_GYROSCOPE       "android.sensor.gyroscope"
+#define SENSOR_STRING_TYPE_LIGHT           "android.sensor.light"
+#define SENSOR_STRING_TYPE_PROXIMITY       "android.sensor.proximity"
+
+typedef struct {
+    union {
+        float v[3];
+        struct {
+            float x;
+            float y;
+            float z;
+        };
+    };
+    int8_t  status;
+    uint8_t reserved[3];
+} sensors_vec_t;
+
+typedef struct {
+    int32_t what;
+    int32_t sensor;
+} meta_data_event_t;
+
+typedef struct sensors_event_t {
+    int32_t version;
+    int32_t sensor;
+    int32_t type;
+    int32_t reserved0;
+    int64_t timestamp;
+    union {
+        union {
+            float             data[16];
+            sensors_vec_t     acceleration;
+            sensors_vec_t     magnetic;
+            sensors_vec_t     gyro;
+            float             distance;
+            float             light;
+            meta_data_event_t meta_data;
+        };
+        union {
+            uint64_t data[8];
+            uint64_t step_counter;
+        } u64;
+    };
+    uint32_t flags;
+    uint32_t reserved1[3];
+} sensors_event_t;
+
+struct sensor_t {
+    const char *name;
+    const char *vendor;
+    int         version;
+    int         handle;
+    int         type;
+    float       maxRange;
+    float       resolution;
+    float       power;
+    int32_t     minDelay;
+    uint32_t    fifoReservedEventCount;
+    uint32_t    fifoMaxEventCount;
+    const char *stringType;
+    const char *requiredPermission;
+#ifdef __LP64__
+    int64_t     maxDelay;
+    uint64_t    flags;
+#else
+    int32_t     maxDelay;
+    uint32_t    flags;
+#endif
+    void       *reserved[2];
+};
+
+struct sensors_module_t {
+    struct hw_module_t common;
+    int (*get_sensors_list)(struct sensors_module_t *module,
+                            struct sensor_t const **list);
+    int (*set_operation_mode)(unsigned int mode);
+};
+
+struct sensors_poll_device_t {
+    struct hw_device_t common;
+    int (*activate)(struct sensors_poll_device_t *dev, int sensor_handle, int enabled);
+    int (*setDelay)(struct sensors_poll_device_t *dev, int sensor_handle,
+                    int64_t sampling_period_ns);
+    int (*poll)(struct sensors_poll_device_t *dev, sensors_event_t *data, int count);
+};
+
+struct sensors_direct_mem_t;
+struct sensors_direct_cfg_t;
+
+typedef struct sensors_poll_device_1 {
+    union {
+        struct sensors_poll_device_t v0;
+        struct {
+            struct hw_device_t common;
+            int (*activate)(struct sensors_poll_device_t *dev, int sensor_handle, int enabled);
+            int (*setDelay)(struct sensors_poll_device_t *dev, int sensor_handle,
+                            int64_t sampling_period_ns);
+            int (*poll)(struct sensors_poll_device_t *dev, sensors_event_t *data, int count);
+        };
+    };
+    int (*batch)(struct sensors_poll_device_1 *dev, int sensor_handle, int flags,
+                 int64_t sampling_period_ns, int64_t max_report_latency_ns);
+    int (*flush)(struct sensors_poll_device_1 *dev, int sensor_handle);
+    int (*inject_sensor_data)(struct sensors_poll_device_1 *dev, const sensors_event_t *data);
+    int (*register_direct_channel)(struct sensors_poll_device_1 *dev,
+                                   const struct sensors_direct_mem_t *mem, int channel_handle);
+    int (*config_direct_report)(struct sensors_poll_device_1 *dev, int sensor_handle,
+                                int channel_handle, const struct sensors_direct_cfg_t *config);
+    void (*reserved_procs[5])(void);
+} sensors_poll_device_1_t;
+
+/* ============================================================================
+ * IIO Sensor Channel State & Ring Queue
+ * ============================================================================ */
+#define REMEIZU_MAX_SENSORS     16
+#define REMEIZU_EVENT_RING_SIZE 256U
+#define REMEIZU_IIO_SYSFS_ROOT  "/sys/bus/iio/devices"
+
+struct iio_sensor_entry {
+    struct sensor_t desc;
+    char   name_buf[64];
+    char   iio_dir[128];
+    char   dev_node[64];
+    char   ch_path[3][192];
+    double scale[3];
+    double offset[3];
+    remeizu_mount_matrix_t mount_mat;
+    bool   is_processed;
+    bool   prox_high_near;
+    double prox_threshold;
+
+    bool    active;
+    int64_t period_ns;
+    int64_t max_latency_ns;
+    int64_t next_sample_ns;
+    bool    has_last_scalar;
+    float   last_scalar;
+};
+
+struct remeizu_sensors_device {
+    sensors_poll_device_1_t base;
+    pthread_mutex_t lock;
+    pthread_cond_t  cond;
+    pthread_t       worker;
+    bool            worker_running;
+    bool            stop_requested;
+    int             wake_pipe[2];
+
+    sensors_event_t ring[REMEIZU_EVENT_RING_SIZE];
+    uint32_t        ring_head;
+    uint32_t        ring_tail;
+    uint32_t        ring_count;
+};
+
+static pthread_mutex_t g_scan_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_scanned = false;
+static int g_sensor_count = 0;
+static struct iio_sensor_entry g_sensors[REMEIZU_MAX_SENSORS];
+static struct sensor_t g_sensor_list[REMEIZU_MAX_SENSORS];
+static unsigned int g_operation_mode = SENSOR_HAL_NORMAL_MODE;
+
+/* ============================================================================
+ * Sysfs IIO Reading & Scanning Helpers
+ * ============================================================================ */
+static int64_t now_boottime_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+    }
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static bool sysfs_read_str(const char *path, char *buf, size_t sz) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    ssize_t n = read(fd, buf, sz - 1U);
+    close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+        buf[--n] = '\0';
+    }
+    return true;
+}
+
+static bool sysfs_read_double(const char *path, double *out) {
+    char buf[64];
+    if (!sysfs_read_str(path, buf, sizeof(buf))) {
+        return false;
+    }
+    char *end = NULL;
+    double v = strtod(buf, &end);
+    if (!end || end == buf) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static void sysfs_write_double(const char *path, double val) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    char buf[32];
+    int len = snprintf(buf, sizeof(buf), "%.2f\n", val);
+    if (len > 0) {
+        (void)write(fd, buf, (size_t)len);
+    }
+    close(fd);
+}
+
+static void init_identity_matrix(remeizu_mount_matrix_t *mat) {
+    memset(mat, 0, sizeof(*mat));
+    mat->m[0] = 1.0f;
+    mat->m[4] = 1.0f;
+    mat->m[8] = 1.0f;
+}
+
+static void load_axis_params(const char *dir, const char *prefix,
+                             struct iio_sensor_entry *ent) {
+    static const char axes[3] = {'x', 'y', 'z'};
+    char path[192];
+
+    double shared_scale = 1.0;
+    double shared_offset = 0.0;
+    snprintf(path, sizeof(path), "%s/%s_scale", dir, prefix);
+    (void)sysfs_read_double(path, &shared_scale);
+    snprintf(path, sizeof(path), "%s/%s_offset", dir, prefix);
+    (void)sysfs_read_double(path, &shared_offset);
+
+    for (int i = 0; i < 3; i++) {
+        ent->scale[i] = shared_scale;
+        ent->offset[i] = shared_offset;
+
+        snprintf(path, sizeof(path), "%s/%s_%c_scale", dir, prefix, axes[i]);
+        (void)sysfs_read_double(path, &ent->scale[i]);
+        snprintf(path, sizeof(path), "%s/%s_%c_offset", dir, prefix, axes[i]);
+        (void)sysfs_read_double(path, &ent->offset[i]);
+
+        snprintf(ent->ch_path[i], sizeof(ent->ch_path[i]), "%s/%s_%c_raw", dir, prefix, axes[i]);
+        if (access(ent->ch_path[i], R_OK) != 0) {
+            snprintf(ent->ch_path[i], sizeof(ent->ch_path[i]),
+                     "%s/%s_%c_input", dir, prefix, axes[i]);
+            ent->is_processed = true;
+            ent->scale[i] = 1.0;
+            ent->offset[i] = 0.0;
+        }
+    }
+}
+
+static void add_iio_sensor(const char *iio_dir, const char *dev_name,
+                           const char *iio_dev_entry, unsigned int cap) {
+    if (g_sensor_count >= REMEIZU_MAX_SENSORS) {
+        return;
+    }
+
+    struct iio_sensor_entry *ent = &g_sensors[g_sensor_count];
+    memset(ent, 0, sizeof(*ent));
+    snprintf(ent->iio_dir, sizeof(ent->iio_dir), "%s", iio_dir);
+    snprintf(ent->dev_node, sizeof(ent->dev_node), "/dev/%s", iio_dev_entry);
+    init_identity_matrix(&ent->mount_mat);
+
+    char mm_path[192];
+    char mm_buf[128];
+    snprintf(mm_path, sizeof(mm_path), "%s/mount_matrix", iio_dir);
+    if (sysfs_read_str(mm_path, mm_buf, sizeof(mm_buf))) {
+        (void)remeizu_iio_parse_mount_matrix(mm_buf, &ent->mount_mat);
+    }
+
+    int handle = g_sensor_count + 1;
+    ent->period_ns = 20000000LL; /* 50 Hz default */
+
+    struct sensor_t *d = &ent->desc;
+    d->vendor = "ReMeizu Linux IIO";
+    d->version = 1;
+    d->handle = handle;
+    d->requiredPermission = "";
+    d->fifoReservedEventCount = 0;
+    d->fifoMaxEventCount = 64;
+
+    if (cap == REMEIZU_IIO_CAP_ACCEL) {
+        snprintf(ent->name_buf, sizeof(ent->name_buf), "%s Accelerometer", dev_name);
+        load_axis_params(iio_dir, "in_accel", ent);
+        d->type = SENSOR_TYPE_ACCELEROMETER;
+        d->stringType = SENSOR_STRING_TYPE_ACCELEROMETER;
+        d->maxRange = 16.0f * REMEIZU_GRAVITY_EARTH;
+        d->resolution = (float)(ent->scale[0] > 0.0 ? ent->scale[0] : 0.001);
+        d->power = 0.25f;
+        d->minDelay = 5000;    /* 200 Hz */
+        d->maxDelay = 200000;  /* 5 Hz */
+        d->flags = SENSOR_FLAG_CONTINUOUS_MODE;
+    } else if (cap == REMEIZU_IIO_CAP_GYRO) {
+        snprintf(ent->name_buf, sizeof(ent->name_buf), "%s Gyroscope", dev_name);
+        load_axis_params(iio_dir, "in_anglvel", ent);
+        d->type = SENSOR_TYPE_GYROSCOPE;
+        d->stringType = SENSOR_STRING_TYPE_GYROSCOPE;
+        d->maxRange = 34.906585f; /* 2000 dps in rad/s */
+        d->resolution = (float)(ent->scale[0] > 0.0 ? ent->scale[0] : 0.001);
+        d->power = 0.85f;
+        d->minDelay = 5000;
+        d->maxDelay = 200000;
+        d->flags = SENSOR_FLAG_CONTINUOUS_MODE;
+    } else if (cap == REMEIZU_IIO_CAP_MAGN) {
+        snprintf(ent->name_buf, sizeof(ent->name_buf), "%s Magnetometer", dev_name);
+        load_axis_params(iio_dir, "in_magn", ent);
+        d->type = SENSOR_TYPE_MAGNETIC_FIELD;
+        d->stringType = SENSOR_STRING_TYPE_MAGNETIC_FIELD;
+        d->maxRange = 4900.0f; /* uT */
+        d->resolution = (float)(ent->scale[0] > 0.0 ? ent->scale[0] * REMEIZU_GAUSS_TO_UT : 0.15);
+        d->power = 0.50f;
+        d->minDelay = 10000;
+        d->maxDelay = 200000;
+        d->flags = SENSOR_FLAG_CONTINUOUS_MODE;
+    } else if (cap == REMEIZU_IIO_CAP_LIGHT) {
+        snprintf(ent->name_buf, sizeof(ent->name_buf), "%s Ambient Light", dev_name);
+        ent->scale[0] = 1.0;
+        ent->offset[0] = 0.0;
+        snprintf(ent->ch_path[0], sizeof(ent->ch_path[0]), "%s/in_illuminance_input", iio_dir);
+        if (access(ent->ch_path[0], R_OK) == 0) {
+            ent->is_processed = true;
+        } else {
+            snprintf(ent->ch_path[0], sizeof(ent->ch_path[0]), "%s/in_illuminance_raw", iio_dir);
+            char spath[192];
+            snprintf(spath, sizeof(spath), "%s/in_illuminance_scale", iio_dir);
+            (void)sysfs_read_double(spath, &ent->scale[0]);
+        }
+        d->type = SENSOR_TYPE_LIGHT;
+        d->stringType = SENSOR_STRING_TYPE_LIGHT;
+        d->maxRange = 65535.0f;
+        d->resolution = 1.0f;
+        d->power = 0.15f;
+        d->minDelay = 0;
+        d->maxDelay = 1000000;
+        d->flags = SENSOR_FLAG_ON_CHANGE_MODE;
+    } else if (cap == REMEIZU_IIO_CAP_PROX) {
+        snprintf(ent->name_buf, sizeof(ent->name_buf), "%s Proximity", dev_name);
+        ent->scale[0] = 1.0;
+        ent->offset[0] = 0.0;
+        ent->prox_high_near = true;
+        ent->prox_threshold = 50.0;
+        snprintf(ent->ch_path[0], sizeof(ent->ch_path[0]), "%s/in_proximity_raw", iio_dir);
+        if (access(ent->ch_path[0], R_OK) != 0) {
+            snprintf(ent->ch_path[0], sizeof(ent->ch_path[0]), "%s/in_proximity_input", iio_dir);
+        }
+        char spath[192];
+        snprintf(spath, sizeof(spath), "%s/in_proximity_scale", iio_dir);
+        (void)sysfs_read_double(spath, &ent->scale[0]);
+        d->type = SENSOR_TYPE_PROXIMITY;
+        d->stringType = SENSOR_STRING_TYPE_PROXIMITY;
+        d->maxRange = REMEIZU_PROX_FAR_CM;
+        d->resolution = 5.0f;
+        d->power = 0.50f;
+        d->minDelay = 0;
+        d->maxDelay = 1000000;
+        d->flags = SENSOR_FLAG_ON_CHANGE_MODE | SENSOR_FLAG_WAKE_UP;
+    } else {
+        return;
+    }
+
+    d->name = ent->name_buf;
+    g_sensor_list[g_sensor_count] = *d;
+    g_sensor_count++;
+}
+
+static void scan_iio_devices_locked(void) {
+    if (g_scanned) {
+        return;
+    }
+
+    DIR *root = opendir(REMEIZU_IIO_SYSFS_ROOT);
+    if (!root) {
+        g_scanned = true;
+        return;
+    }
+
+    struct dirent *de;
+    while ((de = readdir(root)) != NULL && g_sensor_count < REMEIZU_MAX_SENSORS) {
+        if (strncmp(de->d_name, "iio:device", 10) != 0) {
+            continue;
+        }
+        char dev_dir[128];
+        snprintf(dev_dir, sizeof(dev_dir), "%s/%s", REMEIZU_IIO_SYSFS_ROOT, de->d_name);
+
+        char name_path[192];
+        char dev_name[64];
+        snprintf(name_path, sizeof(name_path), "%s/name", dev_dir);
+        if (!sysfs_read_str(name_path, dev_name, sizeof(dev_name))) {
+            snprintf(dev_name, sizeof(dev_name), "%s", de->d_name);
+        }
+
+        DIR *sub = opendir(dev_dir);
+        if (!sub) {
+            continue;
+        }
+        unsigned int caps = 0U;
+        struct dirent *fe;
+        while ((fe = readdir(sub)) != NULL) {
+            caps |= remeizu_iio_classify_filename(fe->d_name);
+        }
+        closedir(sub);
+
+        static const unsigned int ordered_caps[5] = {
+            REMEIZU_IIO_CAP_ACCEL,
+            REMEIZU_IIO_CAP_GYRO,
+            REMEIZU_IIO_CAP_MAGN,
+            REMEIZU_IIO_CAP_LIGHT,
+            REMEIZU_IIO_CAP_PROX,
+        };
+        for (size_t i = 0; i < 5U; i++) {
+            if ((caps & ordered_caps[i]) != 0U) {
+                add_iio_sensor(dev_dir, dev_name, de->d_name, ordered_caps[i]);
+            }
+        }
+    }
+
+    closedir(root);
+    g_scanned = true;
+}
+
+/* ============================================================================
+ * Event Queue & Polling/Trigger Worker Thread
+ * ============================================================================ */
+static void ring_push_locked(struct remeizu_sensors_device *sdev, const sensors_event_t *ev) {
+    if (sdev->ring_count == REMEIZU_EVENT_RING_SIZE) {
+        sdev->ring_head = (sdev->ring_head + 1U) % REMEIZU_EVENT_RING_SIZE;
+        sdev->ring_count--;
+    }
+    sdev->ring[sdev->ring_tail] = *ev;
+    sdev->ring_tail = (sdev->ring_tail + 1U) % REMEIZU_EVENT_RING_SIZE;
+    sdev->ring_count++;
+    pthread_cond_signal(&sdev->cond);
+}
+
+static void wake_worker(struct remeizu_sensors_device *sdev) {
+    char b = 1;
+    if (sdev->wake_pipe[1] >= 0) {
+        (void)write(sdev->wake_pipe[1], &b, 1);
+    }
+}
+
+static bool sample_iio_sensor(struct iio_sensor_entry *ent, int64_t ts_ns,
+                              sensors_event_t *out_ev) {
+    memset(out_ev, 0, sizeof(*out_ev));
+    out_ev->version = (int32_t)sizeof(sensors_event_t);
+    out_ev->sensor = ent->desc.handle;
+    out_ev->type = ent->desc.type;
+    out_ev->timestamp = ts_ns;
+
+    if (ent->desc.type == SENSOR_TYPE_ACCELEROMETER ||
+        ent->desc.type == SENSOR_TYPE_GYROSCOPE ||
+        ent->desc.type == SENSOR_TYPE_MAGNETIC_FIELD) {
+        double raw[3];
+        for (int i = 0; i < 3; i++) {
+            if (!sysfs_read_double(ent->ch_path[i], &raw[i])) {
+                return false;
+            }
+        }
+        float xyz[3];
+        if (ent->desc.type == SENSOR_TYPE_ACCELEROMETER) {
+            remeizu_iio_convert_accel(raw, ent->offset, ent->scale, &ent->mount_mat, xyz);
+            out_ev->acceleration.x = xyz[0];
+            out_ev->acceleration.y = xyz[1];
+            out_ev->acceleration.z = xyz[2];
+            out_ev->acceleration.status = SENSOR_STATUS_ACCURACY_HIGH;
+        } else if (ent->desc.type == SENSOR_TYPE_GYROSCOPE) {
+            remeizu_iio_convert_gyro(raw, ent->offset, ent->scale, &ent->mount_mat, xyz);
+            out_ev->gyro.x = xyz[0];
+            out_ev->gyro.y = xyz[1];
+            out_ev->gyro.z = xyz[2];
+            out_ev->gyro.status = SENSOR_STATUS_ACCURACY_HIGH;
+        } else {
+            remeizu_iio_convert_magn_gauss(raw, ent->offset, ent->scale, &ent->mount_mat, xyz);
+            out_ev->magnetic.x = xyz[0];
+            out_ev->magnetic.y = xyz[1];
+            out_ev->magnetic.z = xyz[2];
+            out_ev->magnetic.status = SENSOR_STATUS_ACCURACY_HIGH;
+        }
+        return true;
+    }
+
+    if (ent->desc.type == SENSOR_TYPE_LIGHT) {
+        double raw = 0.0;
+        if (!sysfs_read_double(ent->ch_path[0], &raw)) {
+            return false;
+        }
+        float lux = remeizu_iio_convert_light(raw, ent->offset[0], ent->scale[0], ent->is_processed);
+        if (ent->has_last_scalar && lux == ent->last_scalar) {
+            return false;
+        }
+        ent->has_last_scalar = true;
+        ent->last_scalar = lux;
+        out_ev->light = lux;
+        return true;
+    }
+
+    if (ent->desc.type == SENSOR_TYPE_PROXIMITY) {
+        double raw = 0.0;
+        if (!sysfs_read_double(ent->ch_path[0], &raw)) {
+            return false;
+        }
+        float cm = remeizu_iio_convert_proximity(raw, ent->offset[0], ent->scale[0],
+                                                 ent->prox_threshold, ent->prox_high_near, false);
+        if (ent->has_last_scalar && cm == ent->last_scalar) {
+            return false;
+        }
+        ent->has_last_scalar = true;
+        ent->last_scalar = cm;
+        out_ev->distance = cm;
+        return true;
+    }
+
+    return false;
+}
+
+static void *sensors_worker_thread(void *arg) {
+    struct remeizu_sensors_device *sdev = (struct remeizu_sensors_device *)arg;
+
+    for (;;) {
+        pthread_mutex_lock(&sdev->lock);
+        if (sdev->stop_requested) {
+            pthread_mutex_unlock(&sdev->lock);
+            break;
+        }
+
+        int64_t now = now_boottime_ns();
+        int64_t earliest_due = 0;
+        bool any_active = false;
+
+        for (int i = 0; i < g_sensor_count; i++) {
+            struct iio_sensor_entry *ent = &g_sensors[i];
+            if (!ent->active || g_operation_mode == SENSOR_HAL_DATA_INJECTION_MODE) {
+                continue;
+            }
+            any_active = true;
+            if (now >= ent->next_sample_ns) {
+                sensors_event_t ev;
+                if (sample_iio_sensor(ent, now, &ev)) {
+                    ring_push_locked(sdev, &ev);
+                }
+                int64_t step = ent->period_ns > 1000000LL ? ent->period_ns : 1000000LL;
+                ent->next_sample_ns = now + step;
+            }
+            if (earliest_due == 0 || ent->next_sample_ns < earliest_due) {
+                earliest_due = ent->next_sample_ns;
+            }
+        }
+        pthread_mutex_unlock(&sdev->lock);
+
+        int timeout_ms = -1;
+        if (any_active) {
+            int64_t delta_ns = earliest_due - now_boottime_ns();
+            timeout_ms = (delta_ns > 0) ? (int)(delta_ns / 1000000LL) : 1;
+            if (timeout_ms < 1) {
+                timeout_ms = 1;
+            }
+        }
+
+        struct pollfd pfd = {
+            .fd     = sdev->wake_pipe[0],
+            .events = POLLIN,
+        };
+        if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLIN) != 0) {
+            char drain[32];
+            (void)read(sdev->wake_pipe[0], drain, sizeof(drain));
+        }
+    }
+
+    return NULL;
+}
+
+static struct iio_sensor_entry *find_sensor_by_handle(int handle) {
+    for (int i = 0; i < g_sensor_count; i++) {
+        if (g_sensors[i].desc.handle == handle) {
+            return &g_sensors[i];
+        }
+    }
+    return NULL;
+}
+
+/* ============================================================================
+ * Android Sensors HAL v1.3 Device Callbacks
+ * ============================================================================ */
+static int sensors_activate(struct sensors_poll_device_t *dev, int handle, int enabled) {
+    struct remeizu_sensors_device *sdev = (struct remeizu_sensors_device *)dev;
+    pthread_mutex_lock(&sdev->lock);
+    struct iio_sensor_entry *ent = find_sensor_by_handle(handle);
+    if (!ent) {
+        pthread_mutex_unlock(&sdev->lock);
+        return -EINVAL;
+    }
+
+    ent->active = (enabled != 0);
+    ent->has_last_scalar = false;
+    ent->next_sample_ns = now_boottime_ns();
+    pthread_mutex_unlock(&sdev->lock);
+    wake_worker(sdev);
+    return 0;
+}
+
+static int sensors_set_delay(struct sensors_poll_device_t *dev, int handle,
+                             int64_t sampling_period_ns) {
+    struct remeizu_sensors_device *sdev = (struct remeizu_sensors_device *)dev;
+    pthread_mutex_lock(&sdev->lock);
+    struct iio_sensor_entry *ent = find_sensor_by_handle(handle);
+    if (!ent) {
+        pthread_mutex_unlock(&sdev->lock);
+        return -EINVAL;
+    }
+
+    int64_t min_ns = (ent->desc.minDelay > 0) ? ((int64_t)ent->desc.minDelay * 1000LL) : 10000000LL;
+    int64_t max_ns = (ent->desc.maxDelay > 0) ? ((int64_t)ent->desc.maxDelay * 1000LL) : 1000000000LL;
+    if (sampling_period_ns < min_ns) {
+        sampling_period_ns = min_ns;
+    }
+    if (sampling_period_ns > max_ns) {
+        sampling_period_ns = max_ns;
+    }
+    ent->period_ns = sampling_period_ns;
+
+    /* Best-effort hardware ODR update via IIO sampling_frequency sysfs */
+    if (sampling_period_ns > 0) {
+        char freq_path[192];
+        snprintf(freq_path, sizeof(freq_path), "%s/sampling_frequency", ent->iio_dir);
+        sysfs_write_double(freq_path, 1e9 / (double)sampling_period_ns);
+    }
+
+    pthread_mutex_unlock(&sdev->lock);
+    wake_worker(sdev);
+    return 0;
+}
+
+static int sensors_batch(struct sensors_poll_device_1 *dev, int handle, int flags,
+                         int64_t sampling_period_ns, int64_t max_report_latency_ns) {
+    struct remeizu_sensors_device *sdev = (struct remeizu_sensors_device *)dev;
+    if (max_report_latency_ns < 0) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&sdev->lock);
+    struct iio_sensor_entry *ent = find_sensor_by_handle(handle);
+    if (!ent) {
+        pthread_mutex_unlock(&sdev->lock);
+        return -EINVAL;
+    }
+    if ((flags & SENSORS_BATCH_DRY_RUN) != 0) {
+        pthread_mutex_unlock(&sdev->lock);
+        return 0;
+    }
+    ent->max_latency_ns = max_report_latency_ns;
+    pthread_mutex_unlock(&sdev->lock);
+
+    return sensors_set_delay(&dev->v0, handle, sampling_period_ns);
+}
+
+static int sensors_flush(struct sensors_poll_device_1 *dev, int handle) {
+    struct remeizu_sensors_device *sdev = (struct remeizu_sensors_device *)dev;
+    pthread_mutex_lock(&sdev->lock);
+    struct iio_sensor_entry *ent = find_sensor_by_handle(handle);
+    if (!ent || !ent->active) {
+        pthread_mutex_unlock(&sdev->lock);
+        return -EINVAL;
+    }
+
+    sensors_event_t meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.version = (int32_t)sizeof(sensors_event_t);
+    meta.sensor = 0;
+    meta.type = SENSOR_TYPE_META_DATA;
+    meta.timestamp = 0;
+    meta.meta_data.what = META_DATA_FLUSH_COMPLETE;
+    meta.meta_data.sensor = handle;
+    ring_push_locked(sdev, &meta);
+
+    pthread_mutex_unlock(&sdev->lock);
+    return 0;
+}
+
+static int sensors_inject_data(struct sensors_poll_device_1 *dev, const sensors_event_t *data) {
+    if (!dev || !data) {
+        return -EINVAL;
+    }
+    if (g_operation_mode != SENSOR_HAL_DATA_INJECTION_MODE) {
+        return -EPERM;
+    }
+    struct remeizu_sensors_device *sdev = (struct remeizu_sensors_device *)dev;
+    pthread_mutex_lock(&sdev->lock);
+    ring_push_locked(sdev, data);
+    pthread_mutex_unlock(&sdev->lock);
+    return 0;
+}
+
+static int sensors_poll(struct sensors_poll_device_t *dev, sensors_event_t *data, int count) {
+    if (!dev || !data || count <= 0) {
+        return -EINVAL;
+    }
+    struct remeizu_sensors_device *sdev = (struct remeizu_sensors_device *)dev;
+
+    pthread_mutex_lock(&sdev->lock);
+    while (sdev->ring_count == 0U && !sdev->stop_requested) {
+        pthread_cond_wait(&sdev->cond, &sdev->lock);
+    }
+
+    int emitted = 0;
+    while (emitted < count && sdev->ring_count > 0U) {
+        data[emitted++] = sdev->ring[sdev->ring_head];
+        sdev->ring_head = (sdev->ring_head + 1U) % REMEIZU_EVENT_RING_SIZE;
+        sdev->ring_count--;
+    }
+    pthread_mutex_unlock(&sdev->lock);
+    return emitted;
+}
+
+static int sensors_close_dev(hw_device_t *device) {
+    if (!device) {
+        return -EINVAL;
+    }
+    struct remeizu_sensors_device *sdev = (struct remeizu_sensors_device *)device;
+    pthread_mutex_lock(&sdev->lock);
+    sdev->stop_requested = true;
+    pthread_cond_broadcast(&sdev->cond);
+    pthread_mutex_unlock(&sdev->lock);
+
+    wake_worker(sdev);
+    if (sdev->worker_running) {
+        pthread_join(sdev->worker, NULL);
+    }
+    if (sdev->wake_pipe[0] >= 0) {
+        close(sdev->wake_pipe[0]);
+    }
+    if (sdev->wake_pipe[1] >= 0) {
+        close(sdev->wake_pipe[1]);
+    }
+    pthread_cond_destroy(&sdev->cond);
+    pthread_mutex_destroy(&sdev->lock);
+    free(sdev);
+    return 0;
+}
+
+/* ============================================================================
+ * Sensors Module Entry Points
+ * ============================================================================ */
+static int sensors_get_list(struct sensors_module_t *module, struct sensor_t const **list) {
+    (void)module;
+    if (!list) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&g_scan_lock);
+    scan_iio_devices_locked();
+    *list = g_sensor_list;
+    int count = g_sensor_count;
+    pthread_mutex_unlock(&g_scan_lock);
+    return count;
+}
+
+static int sensors_set_op_mode(unsigned int mode) {
+    if (mode != SENSOR_HAL_NORMAL_MODE && mode != SENSOR_HAL_DATA_INJECTION_MODE) {
+        return -EINVAL;
+    }
+    g_operation_mode = mode;
+    return 0;
+}
+
+static int sensors_mod_open(const hw_module_t *module, const char *id, hw_device_t **device) {
+    if (!module || !id || !device || strcmp(id, SENSORS_HARDWARE_POLL) != 0) {
+        return -EINVAL;
+    }
+
+    pthread_mutex_lock(&g_scan_lock);
+    scan_iio_devices_locked();
+    pthread_mutex_unlock(&g_scan_lock);
+
+    struct remeizu_sensors_device *sdev = calloc(1, sizeof(*sdev));
+    if (!sdev) {
+        return -ENOMEM;
+    }
+
+    if (pipe(sdev->wake_pipe) != 0) {
+        free(sdev);
+        return -errno;
+    }
+    (void)fcntl(sdev->wake_pipe[0], F_SETFL, O_NONBLOCK);
+    (void)fcntl(sdev->wake_pipe[1], F_SETFL, O_NONBLOCK);
+
+    pthread_mutex_init(&sdev->lock, NULL);
+    pthread_cond_init(&sdev->cond, NULL);
+
+    sdev->base.common.tag     = HARDWARE_DEVICE_TAG;
+    sdev->base.common.version = SENSORS_DEVICE_API_VERSION_1_3;
+    sdev->base.common.module  = (hw_module_t *)module;
+    sdev->base.common.close   = sensors_close_dev;
+
+    sdev->base.activate           = sensors_activate;
+    sdev->base.setDelay           = sensors_set_delay;
+    sdev->base.poll               = sensors_poll;
+    sdev->base.batch              = sensors_batch;
+    sdev->base.flush              = sensors_flush;
+    sdev->base.inject_sensor_data = sensors_inject_data;
+
+    if (pthread_create(&sdev->worker, NULL, sensors_worker_thread, sdev) == 0) {
+        sdev->worker_running = true;
+    }
+
+    *device = &sdev->base.common;
+    return 0;
+}
+
+static struct hw_module_methods_t g_sensors_module_methods = {
+    .open = sensors_mod_open,
+};
+
+__attribute__((visibility("default")))
+struct sensors_module_t HAL_MODULE_INFO_SYM = {
+    .common = {
+        .tag                = HARDWARE_MODULE_TAG,
+        .module_api_version = SENSORS_MODULE_API_VERSION_0_1,
+        .hal_api_version    = HARDWARE_HAL_API_VERSION,
+        .id                 = SENSORS_HARDWARE_MODULE_ID,
+        .name               = "ReMeizu Open-Source Linux IIO Sensors HAL",
+        .author             = "ReMeizu Open Source Project",
+        .methods            = &g_sensors_module_methods,
+    },
+    .get_sensors_list   = sensors_get_list,
+    .set_operation_mode = sensors_set_op_mode,
+};

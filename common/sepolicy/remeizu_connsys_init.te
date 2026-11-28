@@ -1,0 +1,7 @@
+type remeizu_connsys_init, domain;
+type remeizu_connsys_init_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(remeizu_connsys_init)
+
+allow remeizu_connsys_init remeizu_connsys_device:chr_file rw_file_perms;
+allow remeizu_connsys_init vendor_file:file rx_file_perms;
