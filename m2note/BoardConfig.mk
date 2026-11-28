@@ -29,5 +29,4 @@ BOARD_CACHEIMAGE_PARTITION_SIZE := 419430400
 BOARD_USERDATAIMAGE_PARTITION_SIZE := 12831948800
 # Tight system partition: skip dexpreopt to keep system.img compact
 WITH_DEXPREOPT := false
-DONT_DEXPREOPT_PREBUILTS := true
 

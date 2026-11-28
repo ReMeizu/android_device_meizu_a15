@@ -39,7 +39,8 @@ TARGET_USERIMAGES_USE_EXT4 := true
 TARGET_USERIMAGES_USE_F2FS := true
 BOARD_HAS_LARGE_FILESYSTEM := true
 
-# Recovery
+# Recovery & Non-A/B OTA (legacy Meizu MTK A-only partition layout)
+AB_OTA_UPDATER := false
 TARGET_RECOVERY_FSTAB := device/meizu/common/fstab.remeizu
 TARGET_RECOVERY_PIXEL_FORMAT := RGBA_8888
 BOARD_USES_FULL_RECOVERY_IMAGE := true
