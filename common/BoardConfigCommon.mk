@@ -54,11 +54,10 @@ TARGET_USES_VULKAN := false
 BOARD_USES_ALSA := true
 USE_XML_AUDIO_POLICY_CONF := 1
 
-# Wi-Fi (cfg80211 / nl80211 over open CONNSYS)
+# Wi-Fi (cfg80211 / nl80211 over open CONNSYS; unset BOARD_WLAN_DEVICE uses AOSP libwifi-hal-fallback)
 BOARD_WPA_SUPPLICANT_DRIVER := NL80211
 WPA_SUPPLICANT_VERSION := VER_0_8_X
 BOARD_HOSTAPD_DRIVER := NL80211
-BOARD_WLAN_DEVICE := generic
 
 # VINTF (Mainline 6.18 kernel + AIDL HALs)
 DEVICE_MANIFEST_FILE += device/meizu/common/vintf/manifest.xml
