@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Common BoardConfig for ReMeizu Android 15 (LineageOS 22.2) on Linux 6.18
 
-# Architecture (pure 64-bit userspace, 100% open-source)
+# Architecture (64-bit userspace)
 TARGET_ARCH := arm64
 TARGET_ARCH_VARIANT := armv8-a
 TARGET_CPU_ABI := arm64-v8a

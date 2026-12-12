@@ -1,8 +1,17 @@
-# ReMeizu Android 15 (LineageOS 22.2) — Unified Open-Source Device Tree
+# Meizu device configurations for Android 15
 
-100% open-source Android 15 (`lineage-22.2`, `bp1a`) device trees for all 10 Meizu MediaTek devices running mainline Linux 6.18 (`ReMeizu/linux-remeizu`) and open-source HALs (`ReMeizu/open-mtk-hal`).
+This experimental LineageOS 22.2 tree pairs ten MediaTek board profiles
+with Linux 6.18. The [common product configuration](common/device-common.mk)
+selects the [HAL sources](hardware/remeizu/Android.bp) in this checkout.
+Each board configuration selects a **prebuilt kernel** with an appended
+device tree from [prebuilt-kernel/](prebuilt-kernel/).
 
-## Supported Devices
+The profiles describe build targets. Boot and peripheral support must be
+tested separately on each board. These builds select permissive SELinux
+and development implementations of KeyMint and Gatekeeper. Use dedicated
+test hardware without personal data.
+
+## Board profiles
 
 | Codename | Model | SoC | GPU | Display | DTB |
 |---|---|---|---|---|---|
@@ -17,14 +26,29 @@
 | `m3s` | Meizu M3s | MT6750 | Mali-T860 | 720x1280 (320dpi) | `mt6750-meizu-m3s.dtb` |
 | `u10` | Meizu U10 | MT6750 | Mali-T860 | 720x1280 (320dpi) | `mt6750-meizu-u10.dtb` |
 
-## Build
+## Build an image
+
+Use a fresh LineageOS checkout. The Android 15 manifest places this tree
+at `device/meizu`. Keep it separate from Android 13 device manifests.
 
 ```bash
 repo init -u https://github.com/LineageOS/android.git -b lineage-22.2 --depth=1 --git-lfs
+mkdir -p .repo/local_manifests
 curl -fsSL https://raw.githubusercontent.com/ReMeizu/android_local_manifests_meizu/lineage-22.2/meizu_a15.xml \
   -o .repo/local_manifests/meizu_a15.xml
-repo sync -c -j4 --no-clone-bundle --no-tags --force-sync
+repo sync -c -j4 --no-clone-bundle --no-tags
 source build/envsetup.sh
 lunch lineage_m5c-bp1a-userdebug
 m bootimage recoveryimage vendorimage systemimage bacon
 ```
+
+For other products, use the lunch choices in the corresponding
+`AndroidProducts.mk`. See the [M5c configuration](m5c/BoardConfig.mk)
+for an example of image parameters and the selected kernel.
+
+## Source coverage
+
+The [Linux 6.18 port](https://github.com/ReMeizu/linux-remeizu) contains
+board descriptions and driver work. A reproducible build of each bundled
+kernel requires its exact source revision and configuration. Separate
+firmware requirements and device validation remain open.

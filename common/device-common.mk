@@ -6,7 +6,7 @@ PRODUCT_ENFORCE_VINTF_MANIFEST := true
 PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := false
 PRODUCT_USE_DYNAMIC_PARTITIONS := false
 
-# Open-source ReMeizu HALs & daemons (from open-mtk-hal mainline-6.18-full)
+# HALs and daemons built from device/meizu/hardware/remeizu
 PRODUCT_PACKAGES += \
     remeizu_connsys_init \
     remeizu_ccci_fsd \
