@@ -42,18 +42,15 @@
 #include <sound/asound.h>
 
 #include "remeizu_audio_routing.h"
+#include "remeizu_hal_abi.h"
 
 /* ============================================================================
- * Self-contained Android hardware/audio.h ABI definitions
- * Compatible with Android 9..17 libhardware (Audio HAL 2.0 & 3.0)
+ * Android 15 hardware/audio.h layout for standalone NDK and Soong builds.
  * ============================================================================ */
-#define HARDWARE_MODULE_TAG             0x544D5748U /* 'HWMT' */
-#define HARDWARE_DEVICE_TAG             0x54445748U /* 'HWDT' */
 #define AUDIO_HARDWARE_MODULE_ID        "audio"
 #define AUDIO_HARDWARE_INTERFACE        "audio_hw_if"
-#define AUDIO_DEVICE_API_VERSION_2_0    0x0200U
-#define AUDIO_DEVICE_API_VERSION_3_0    0x0300U
-#define AUDIO_MODULE_API_VERSION_0_1    0x0001U
+#define AUDIO_DEVICE_API_VERSION_3_0    HARDWARE_DEVICE_API_VERSION(3, 0)
+#define AUDIO_MODULE_API_VERSION_0_1    HARDWARE_MODULE_API_VERSION(0, 1)
 
 #define AUDIO_FORMAT_PCM_16_BIT         0x00000001U
 #define AUDIO_CHANNEL_OUT_MONO          0x00000001U
@@ -71,39 +68,13 @@
 
 #define REMEIZU_MAX_AUDIO_PATCHES       16
 
-struct hw_module_t;
-struct hw_device_t;
-
-struct hw_module_methods_t {
-    int (*open)(const struct hw_module_t *module, const char *id, struct hw_device_t **device);
-};
-
-typedef struct hw_module_t {
-    uint32_t tag;
-    uint16_t module_api_version;
-    uint16_t hal_api_version;
-    const char *id;
-    const char *name;
-    const char *author;
-    struct hw_module_methods_t *methods;
-    void *dso;
-    uint32_t reserved[32 - 7];
-} hw_module_t;
-
-typedef struct hw_device_t {
-    uint32_t tag;
-    uint32_t version;
-    struct hw_module_t *module;
-    uint32_t reserved[12];
-    int (*close)(struct hw_device_t *device);
-} hw_device_t;
-
 struct audio_config {
     uint32_t sample_rate;
     uint32_t channel_mask;
     uint32_t format;
-    void    *offload_info;
-    size_t   frame_count;
+    /* system/audio.h embeds audio_offload_info_t v0.2 by value. PCM leaves it intact. */
+    _Alignas(8) uint8_t offload_info[64];
+    uint32_t frame_count;
 };
 
 /* Minimal opaque forward declarations for HAL 3.0 optional callbacks */
@@ -157,6 +128,8 @@ struct audio_stream_out {
                                        const struct source_metadata *source_metadata);
     int      (*set_event_callback)(struct audio_stream_out *stream,
                                    void *callback, void *cookie);
+    /* Unimplemented slots must stay NULL, ahead of the private stream state. */
+    void     (*optional_callbacks[10])(void); /* update_source_metadata_v7 .. set_latency_mode_callback */
 };
 
 struct audio_stream_in {
@@ -180,6 +153,7 @@ struct audio_stream_in {
     int      (*set_microphone_field_dimension)(const struct audio_stream_in *stream, float zoom);
     void     (*update_sink_metadata)(struct audio_stream_in *stream,
                                      const struct sink_metadata *sink_metadata);
+    void     (*optional_callbacks[1])(void); /* update_sink_metadata_v7 */
 };
 
 struct audio_hw_device {
@@ -225,7 +199,20 @@ struct audio_hw_device {
                                       const struct audio_port_config *config);
     int      (*add_device_effect)(struct audio_hw_device *dev, int device, void *effect);
     int      (*remove_device_effect)(struct audio_hw_device *dev, int device, void *effect);
+    void     (*optional_callbacks[2])(void); /* get_audio_port_v7, set_device_connected_state_v7 */
 };
+
+/* Guard offsets used by external callers, independently of our own accessors. */
+_Static_assert(offsetof(struct audio_config, frame_count) == 80, "audio_config frame_count");
+_Static_assert(sizeof(struct audio_config) == 88, "audio_config size");
+#ifdef __LP64__
+_Static_assert(sizeof(hw_module_t) == 248, "libhardware module size");
+_Static_assert(offsetof(hw_device_t, close) == 112, "libhardware close offset");
+_Static_assert(offsetof(struct audio_hw_device, open_output_stream) == 208, "open_output_stream offset");
+_Static_assert(sizeof(struct audio_hw_device) == 336, "audio_hw_device size");
+_Static_assert(sizeof(struct audio_stream_out) == 328, "audio_stream_out size");
+_Static_assert(sizeof(struct audio_stream_in) == 216, "audio_stream_in size");
+#endif
 
 /* ============================================================================
  * Private HAL Device & Stream Structures
@@ -1472,9 +1459,12 @@ __attribute__((visibility("default")))
 struct hw_module_t HAL_MODULE_INFO_SYM = {
     .tag                = HARDWARE_MODULE_TAG,
     .module_api_version = AUDIO_MODULE_API_VERSION_0_1,
-    .hal_api_version    = 0,
+    .hal_api_version    = HARDWARE_HAL_API_VERSION,
     .id                 = AUDIO_HARDWARE_MODULE_ID,
     .name               = "ReMeizu Open-Source MediaTek ALSA Audio HAL",
     .author             = "ReMeizu Open Source Project",
     .methods            = &hal_module_methods,
 };
+
+/* libhardware resolves this literal symbol with dlsym(). */
+_Static_assert(sizeof(HMI) == sizeof(hw_module_t), "missing audio HMI");
