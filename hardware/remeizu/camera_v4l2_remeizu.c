@@ -6,8 +6,8 @@
  * Clean-room open-source Linux 6.18 V4L2 / Media Controller Camera HAL
  * implementing Android camera_module_t v2.4 and camera3_device_t v3.2:
  *   - Enumerates /dev/media* entities and /dev/video* capture nodes (rear + front)
- *   - Streams NV21, YUV420 (NV12/YU12), YUYV, and Bayer RAW via V4L2 MMAP
- *     (VIDIOC_REQBUFS / VIDIOC_QUERYBUF / VIDIOC_QBUF / VIDIOC_DQBUF)
+ *   - Copies contiguous NV12/NV21 to a single mapped YCbCr_420_888 output
+ *   - Reports unavailable capture metadata separately from buffer delivery
  *   - Controls camera flash/torch via /sys/class/leds/ (flash / torch entries)
  */
 
@@ -56,7 +56,7 @@
 #define HAL_PIXEL_FORMAT_RAW10                   0x25
 
 #define GRALLOC_USAGE_SW_WRITE_OFTEN             0x00000030U
-#define GRALLOC_USAGE_HW_CAMERA_WRITE            0x00020000U
+#define GRALLOC_USAGE_PROTECTED                  0x00004000U
 
 #define CAMERA3_STREAM_OUTPUT                    0
 #define CAMERA3_STREAM_INPUT                     1
@@ -84,6 +84,8 @@
 typedef struct camera_metadata camera_metadata_t;
 typedef const struct native_handle *buffer_handle_t;
 typedef int android_dataspace_t;
+
+#include "camera_yuv_output.h"
 
 typedef struct vendor_tag_ops {
     int         (*get_tag_count)(const struct vendor_tag_ops *v);
@@ -283,7 +285,6 @@ static const struct camera_metadata g_empty_metadata = {
  * ============================================================================ */
 #define REMEIZU_MAX_CAMERAS      4
 #define REMEIZU_V4L2_BUF_COUNT   4U
-#define REMEIZU_MAX_STREAMS      4U
 #define REMEIZU_DEFAULT_WIDTH    1280U
 #define REMEIZU_DEFAULT_HEIGHT   720U
 
@@ -297,10 +298,7 @@ struct v4l2_camera_desc {
     int      orientation;
     bool     is_mplane;
     bool     has_flash;
-    bool     supports_nv21;
-    bool     supports_yuv420;
-    bool     supports_raw;
-    uint32_t default_fourcc;
+    uint32_t yuv_fourcc;
     uint32_t max_width;
     uint32_t max_height;
 };
@@ -325,13 +323,14 @@ struct remeizu_camera_device {
     uint32_t active_height;
     uint32_t active_fourcc;
     bool streaming;
-    bool flushing;
+    uint32_t active_stride;
+    bool have_settings;
 
     struct v4l2_mmap_buf bufs[REMEIZU_V4L2_BUF_COUNT];
     uint32_t num_bufs;
 
-    camera3_stream_t *streams[REMEIZU_MAX_STREAMS];
-    uint32_t num_streams;
+    camera3_stream_t *output;
+    const struct camera_mapper *mapper;
     uint64_t frames_captured;
 };
 
@@ -417,8 +416,10 @@ static bool find_flash_led(char *brightness_path, size_t bp_sz,
             !str_contains_ci(de->d_name, "torch")) {
             continue;
         }
-        snprintf(brightness_path, bp_sz, "/sys/class/leds/%s/brightness", de->d_name);
-        snprintf(max_path, mp_sz, "/sys/class/leds/%s/max_brightness", de->d_name);
+        int n = snprintf(brightness_path, bp_sz, "/sys/class/leds/%s/brightness", de->d_name);
+        if (n < 0 || (size_t)n >= bp_sz) continue;
+        n = snprintf(max_path, mp_sz, "/sys/class/leds/%s/max_brightness", de->d_name);
+        if (n < 0 || (size_t)n >= mp_sz) continue;
         if (access(brightness_path, F_OK) == 0) {
             found = true;
             break;
@@ -440,46 +441,6 @@ static int set_flash_brightness(const struct v4l2_camera_desc *desc, bool enable
     return sysfs_write_int(desc->flash_brightness_path, target);
 }
 
-static uint64_t now_boottime_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-    }
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-static bool is_bayer_fourcc(uint32_t pf) {
-    return pf == V4L2_PIX_FMT_SBGGR8  || pf == V4L2_PIX_FMT_SGBRG8  ||
-           pf == V4L2_PIX_FMT_SGRBG8  || pf == V4L2_PIX_FMT_SRGGB8  ||
-           pf == V4L2_PIX_FMT_SBGGR10 || pf == V4L2_PIX_FMT_SGBRG10 ||
-           pf == V4L2_PIX_FMT_SGRBG10 || pf == V4L2_PIX_FMT_SRGGB10 ||
-           pf == V4L2_PIX_FMT_SBGGR12 || pf == V4L2_PIX_FMT_SRGGB12;
-}
-
-static uint32_t hal_format_to_v4l2(const struct v4l2_camera_desc *desc, int hal_fmt) {
-    switch (hal_fmt) {
-    case HAL_PIXEL_FORMAT_YCrCb_420_SP:
-        return desc->is_mplane ? V4L2_PIX_FMT_NV21M : V4L2_PIX_FMT_NV21;
-    case HAL_PIXEL_FORMAT_YCbCr_420_888:
-    case HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED:
-        if (desc->supports_nv21) {
-            return desc->is_mplane ? V4L2_PIX_FMT_NV21M : V4L2_PIX_FMT_NV21;
-        }
-        if (desc->supports_yuv420) {
-            return desc->is_mplane ? V4L2_PIX_FMT_YUV420M : V4L2_PIX_FMT_YUV420;
-        }
-        return desc->default_fourcc;
-    case HAL_PIXEL_FORMAT_RAW10:
-    case HAL_PIXEL_FORMAT_RAW16:
-        if (desc->supports_raw) {
-            return V4L2_PIX_FMT_SRGGB10;
-        }
-        return desc->default_fourcc;
-    default:
-        return desc->default_fourcc;
-    }
-}
-
 /*
  * Probe /dev/media* entities to classify rear vs front sensors when a media
  * graph exposes camera sensor subdevs (e.g. MediaTek seninf/camsv on 6.18).
@@ -498,7 +459,8 @@ static void probe_media_entities(bool *has_front_entity, bool *has_rear_entity) 
             continue;
         }
         char mpath[64];
-        snprintf(mpath, sizeof(mpath), "/dev/%s", de->d_name);
+        int n = snprintf(mpath, sizeof(mpath), "/dev/%s", de->d_name);
+        if (n < 0 || (size_t)n >= sizeof(mpath)) continue;
         int mfd = open(mpath, O_RDWR | O_CLOEXEC);
         if (mfd < 0) {
             continue;
@@ -569,20 +531,9 @@ static bool probe_v4l2_node(const char *path, struct v4l2_camera_desc *out) {
     fmtd.type = btype;
     while (xioctl(fd, VIDIOC_ENUM_FMT, &fmtd) == 0) {
         uint32_t pf = fmtd.pixelformat;
-        if (out->default_fourcc == 0U) {
-            out->default_fourcc = pf;
-        }
-        if (pf == V4L2_PIX_FMT_NV21 || pf == V4L2_PIX_FMT_NV21M) {
-            out->supports_nv21 = true;
-            out->default_fourcc = pf;
-        } else if (pf == V4L2_PIX_FMT_YUV420 || pf == V4L2_PIX_FMT_YUV420M ||
-                   pf == V4L2_PIX_FMT_NV12   || pf == V4L2_PIX_FMT_NV12M) {
-            out->supports_yuv420 = true;
-            if (!out->supports_nv21) {
-                out->default_fourcc = pf;
-            }
-        } else if (is_bayer_fourcc(pf)) {
-            out->supports_raw = true;
+        /* The M-suffixed formats use separate V4L2 memory planes. */
+        if (pf == V4L2_PIX_FMT_NV12 || pf == V4L2_PIX_FMT_NV21) {
+            out->yuv_fourcc = pf;
         }
 
         struct v4l2_frmsizeenum fsz;
@@ -609,10 +560,6 @@ static bool probe_v4l2_node(const char *path, struct v4l2_camera_desc *out) {
             fsz.index++;
         }
         fmtd.index++;
-    }
-
-    if (out->default_fourcc == 0U) {
-        out->default_fourcc = out->is_mplane ? V4L2_PIX_FMT_NV21M : V4L2_PIX_FMT_NV21;
     }
 
     if (str_contains_ci(out->card_name, "front") ||
@@ -681,7 +628,7 @@ static void enumerate_cameras_locked(void) {
  * V4L2 MMAP Streaming Lifecycle
  * ============================================================================ */
 static void v4l2_stop_streaming_locked(struct remeizu_camera_device *cdev) {
-    if (cdev->v4l2_fd < 0) {
+    if (cdev->v4l2_fd < 0 || !cdev->buf_type) {
         return;
     }
     if (cdev->streaming) {
@@ -738,6 +685,14 @@ static int v4l2_start_streaming_locked(struct remeizu_camera_device *cdev,
     cdev->active_height = cdev->desc.is_mplane ? fmt.fmt.pix_mp.height : fmt.fmt.pix.height;
     cdev->active_fourcc = cdev->desc.is_mplane ? fmt.fmt.pix_mp.pixelformat : fmt.fmt.pix.pixelformat;
 
+    cdev->active_stride = cdev->desc.is_mplane ? fmt.fmt.pix_mp.plane_fmt[0].bytesperline
+                                               : fmt.fmt.pix.bytesperline;
+    if (cdev->active_width != width || cdev->active_height != height ||
+        cdev->active_fourcc != fourcc || cdev->active_stride < width ||
+        (cdev->desc.is_mplane && fmt.fmt.pix_mp.num_planes != 1)) {
+        return -EINVAL;
+    }
+
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
     req.count = REMEIZU_V4L2_BUF_COUNT;
@@ -760,27 +715,36 @@ static int v4l2_start_streaming_locked(struct remeizu_camera_device *cdev,
             buf.m.planes = planes;
             buf.length = 1;
         }
-        if (xioctl(cdev->v4l2_fd, VIDIOC_QUERYBUF, &buf) < 0) {
+        int rc = xioctl(cdev->v4l2_fd, VIDIOC_QUERYBUF, &buf);
+        if (rc < 0 || (cdev->desc.is_mplane && buf.length != 1)) {
+            int err = rc < 0 ? -errno : -EINVAL;
             cdev->num_bufs = i;
             v4l2_stop_streaming_locked(cdev);
-            return -errno;
+            return err;
         }
 
         uint32_t blen = cdev->desc.is_mplane ? planes[0].length : buf.length;
+        if ((uint64_t)cdev->active_stride * (height + height / 2U) > blen) {
+            cdev->num_bufs = i;
+            v4l2_stop_streaming_locked(cdev);
+            return -EINVAL;
+        }
         off_t boff = cdev->desc.is_mplane ? (off_t)planes[0].m.mem_offset : (off_t)buf.m.offset;
         void *mapped = mmap(NULL, blen, PROT_READ | PROT_WRITE, MAP_SHARED, cdev->v4l2_fd, boff);
         if (mapped == MAP_FAILED) {
+            int err = -errno;
             cdev->num_bufs = i;
             v4l2_stop_streaming_locked(cdev);
-            return -errno;
+            return err;
         }
         cdev->bufs[i].start = mapped;
         cdev->bufs[i].length = blen;
 
         if (xioctl(cdev->v4l2_fd, VIDIOC_QBUF, &buf) < 0) {
+            int err = -errno;
             cdev->num_bufs = i + 1U;
             v4l2_stop_streaming_locked(cdev);
-            return -errno;
+            return err;
         }
         cdev->bufs[i].queued = true;
     }
@@ -801,7 +765,8 @@ static int v4l2_start_streaming_locked(struct remeizu_camera_device *cdev,
  * ============================================================================ */
 static int cam3_initialize(const camera3_device_t *dev,
                            const camera3_callback_ops_t *callback_ops) {
-    if (!dev || !dev->priv || !callback_ops) {
+    if (!dev || !dev->priv || !callback_ops || !callback_ops->notify ||
+        !callback_ops->process_capture_result) {
         return -EINVAL;
     }
     struct remeizu_camera_device *cdev = (struct remeizu_camera_device *)dev->priv;
@@ -813,50 +778,39 @@ static int cam3_initialize(const camera3_device_t *dev,
 
 static int cam3_configure_streams(const camera3_device_t *dev,
                                   camera3_stream_configuration_t *stream_list) {
-    if (!dev || !dev->priv || !stream_list || stream_list->num_streams == 0U ||
-        !stream_list->streams || stream_list->num_streams > REMEIZU_MAX_STREAMS) {
-        return -EINVAL;
-    }
+    if (!dev || !dev->priv || !stream_list || stream_list->num_streams != 1 ||
+        !stream_list->streams) return -EINVAL;
+    camera3_stream_t *s = stream_list->streams[0];
+    if (!s || s->stream_type != CAMERA3_STREAM_OUTPUT ||
+        s->format != HAL_PIXEL_FORMAT_YCbCr_420_888 || (s->usage & GRALLOC_USAGE_PROTECTED) ||
+        !s->width || !s->height || ((s->width | s->height) & 1U) ||
+        s->width > INT_MAX || s->height > INT_MAX) return -EINVAL;
 
-    struct remeizu_camera_device *cdev = (struct remeizu_camera_device *)dev->priv;
-    uint32_t out_count = 0U;
-    uint32_t in_count = 0U;
-    camera3_stream_t *primary = NULL;
-
-    for (uint32_t i = 0; i < stream_list->num_streams; i++) {
-        camera3_stream_t *s = stream_list->streams[i];
-        if (!s || s->width == 0U || s->height == 0U) {
-            return -EINVAL;
-        }
-        if (s->stream_type == CAMERA3_STREAM_INPUT) {
-            in_count++;
-        } else if (s->stream_type == CAMERA3_STREAM_OUTPUT ||
-                   s->stream_type == CAMERA3_STREAM_BIDIRECTIONAL) {
-            out_count++;
-            if (!primary || (s->width * s->height > primary->width * primary->height)) {
-                primary = s;
-            }
-        } else {
-            return -EINVAL;
-        }
-    }
-
-    if (out_count == 0U || in_count > 1U || !primary) {
-        return -EINVAL;
-    }
-
+    struct remeizu_camera_device *cdev = dev->priv;
     pthread_mutex_lock(&cdev->lock);
-    cdev->num_streams = stream_list->num_streams;
-    for (uint32_t i = 0; i < stream_list->num_streams; i++) {
-        camera3_stream_t *s = stream_list->streams[i];
-        s->usage |= GRALLOC_USAGE_HW_CAMERA_WRITE | GRALLOC_USAGE_SW_WRITE_OFTEN;
-        s->max_buffers = REMEIZU_V4L2_BUF_COUNT;
-        s->priv = cdev;
-        cdev->streams[i] = s;
+    if (!cdev->cb_ops) {
+        pthread_mutex_unlock(&cdev->lock);
+        return -ENOSYS;
+    }
+    if (!cdev->mapper) {
+        pthread_once(&mapper_once, load_camera_mapper);
+        if (native_mapper.create) cdev->mapper = &native_mapper;
+    }
+    if (!cdev->mapper || (cdev->desc.yuv_fourcc != V4L2_PIX_FMT_NV12 &&
+                          cdev->desc.yuv_fourcc != V4L2_PIX_FMT_NV21)) {
+        pthread_mutex_unlock(&cdev->lock);
+        return -EINVAL;
     }
 
-    uint32_t fourcc = hal_format_to_v4l2(&cdev->desc, primary->format);
-    int rc = v4l2_start_streaming_locked(cdev, primary->width, primary->height, fourcc);
+    cdev->output = NULL;
+    cdev->have_settings = false;
+    int rc = v4l2_start_streaming_locked(cdev, s->width, s->height, cdev->desc.yuv_fourcc);
+    if (!rc) {
+        s->usage = GRALLOC_USAGE_SW_WRITE_OFTEN;
+        s->max_buffers = cdev->num_bufs;
+        s->priv = cdev;
+        cdev->output = s;
+    }
     pthread_mutex_unlock(&cdev->lock);
     return rc;
 }
@@ -870,106 +824,114 @@ static const camera_metadata_t *cam3_construct_default_request_settings(
     return &g_empty_metadata;
 }
 
+static bool wait_readable(int fd) {
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    return poll(&pfd, 1, 100) == 1 && (pfd.revents & POLLIN) &&
+           !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL));
+}
+
+static bool capture_yuv_locked(struct remeizu_camera_device *cdev,
+                               camera3_stream_buffer_t *out, uint64_t *timestamp) {
+    /* Until the fence signals, hand it back as the release fence on failure. */
+    if (out->release_fence >= 0) {
+        if (!wait_readable(out->release_fence)) return false;
+        close(out->release_fence);
+        out->release_fence = -1;
+    }
+    if (!wait_readable(cdev->v4l2_fd)) return false;
+
+    struct v4l2_plane plane = {0};
+    struct v4l2_buffer buf = { .type = cdev->buf_type, .memory = V4L2_MEMORY_MMAP };
+    if (cdev->desc.is_mplane) {
+        buf.m.planes = &plane;
+        buf.length = 1;
+    }
+    if (xioctl(cdev->v4l2_fd, VIDIOC_DQBUF, &buf) < 0) return false;
+    if (buf.index >= cdev->num_bufs || !cdev->bufs[buf.index].queued ||
+        (cdev->desc.is_mplane && buf.length != 1)) {
+        v4l2_stop_streaming_locked(cdev);
+        return false;
+    }
+
+    struct v4l2_mmap_buf *mapped = &cdev->bufs[buf.index];
+    mapped->queued = false;
+    size_t used = cdev->desc.is_mplane ? plane.bytesused : buf.bytesused;
+    size_t offset = cdev->desc.is_mplane ? plane.data_offset : 0;
+    bool ok = false;
+    if (!(buf.flags & V4L2_BUF_FLAG_ERROR) && mapped->start && mapped->start != MAP_FAILED &&
+        used <= mapped->length && offset < used && buf.timestamp.tv_sec >= 0 &&
+        buf.timestamp.tv_usec >= 0 && buf.timestamp.tv_usec < 1000000 &&
+        (buf.timestamp.tv_sec || buf.timestamp.tv_usec)) {
+        *timestamp = (uint64_t)buf.timestamp.tv_sec * 1000000000ULL +
+                     (uint64_t)buf.timestamp.tv_usec * 1000ULL;
+        ok = camera_write_yuv(cdev->mapper, *out->buffer, cdev->active_width,
+                              cdev->active_height, cdev->active_fourcc, cdev->active_stride,
+                              (const uint8_t *)mapped->start + offset, used - offset);
+    }
+    /* The driver may overwrite the MMAP region immediately after QBUF. */
+    if (xioctl(cdev->v4l2_fd, VIDIOC_QBUF, &buf) < 0) {
+        v4l2_stop_streaming_locked(cdev);
+        return false;
+    }
+    mapped->queued = true;
+    return ok;
+}
+
 static int cam3_process_capture_request(const camera3_device_t *dev,
                                         camera3_capture_request_t *request) {
-    if (!dev || !dev->priv || !request || request->num_output_buffers == 0U ||
-        !request->output_buffers) {
+    if (!dev || !dev->priv || !request || request->input_buffer ||
+        request->num_output_buffers != 1 || !request->output_buffers) return -EINVAL;
+
+    struct remeizu_camera_device *cdev = dev->priv;
+    pthread_mutex_lock(&cdev->lock);
+    const camera3_callback_ops_t *cb = cdev->cb_ops;
+    if (!cb || !cdev->output || !cdev->streaming) {
+        pthread_mutex_unlock(&cdev->lock);
+        return -ENOSYS;
+    }
+    camera3_stream_buffer_t out = request->output_buffers[0];
+    if ((!request->settings && !cdev->have_settings) || out.stream != cdev->output ||
+        out.stream->width != cdev->active_width || out.stream->height != cdev->active_height ||
+        out.stream->format != HAL_PIXEL_FORMAT_YCbCr_420_888 ||
+        out.stream->stream_type != CAMERA3_STREAM_OUTPUT ||
+        (out.stream->usage & GRALLOC_USAGE_PROTECTED) ||
+        out.status != CAMERA3_BUFFER_STATUS_OK || !out.buffer || !*out.buffer ||
+        out.acquire_fence < -1) {
+        /* Rejected requests and all their fences still belong to the caller. */
+        pthread_mutex_unlock(&cdev->lock);
         return -EINVAL;
     }
-
-    struct remeizu_camera_device *cdev = (struct remeizu_camera_device *)dev->priv;
-    pthread_mutex_lock(&cdev->lock);
-
-    if (!cdev->cb_ops) {
-        pthread_mutex_unlock(&cdev->lock);
-        return -ENODEV;
-    }
-
-    bool frame_ok = false;
-    uint64_t ts_ns = now_boottime_ns();
-
-    if (cdev->streaming && !cdev->flushing && cdev->v4l2_fd >= 0) {
-        struct pollfd pfd = {
-            .fd     = cdev->v4l2_fd,
-            .events = POLLIN,
+    cdev->have_settings = true;
+    out.release_fence = out.acquire_fence;
+    out.acquire_fence = -1;
+    uint64_t timestamp = 0;
+    bool copied = capture_yuv_locked(cdev, &out, &timestamp);
+    out.status = copied ? CAMERA3_BUFFER_STATUS_OK : CAMERA3_BUFFER_STATUS_ERROR;
+    if (copied) {
+        cdev->frames_captured++;
+        const camera3_notify_msg_t shutter = {
+            .type = CAMERA3_MSG_SHUTTER,
+            .message.shutter = { .frame_number = request->frame_number, .timestamp = timestamp },
         };
-        int prc = poll(&pfd, 1, 200);
-        if (prc > 0 && (pfd.revents & POLLIN) != 0) {
-            struct v4l2_buffer buf;
-            struct v4l2_plane planes[VIDEO_MAX_PLANES];
-            memset(&buf, 0, sizeof(buf));
-            memset(planes, 0, sizeof(planes));
-            buf.type = cdev->buf_type;
-            buf.memory = V4L2_MEMORY_MMAP;
-            if (cdev->desc.is_mplane) {
-                buf.m.planes = planes;
-                buf.length = 1;
-            }
-            if (xioctl(cdev->v4l2_fd, VIDIOC_DQBUF, &buf) == 0) {
-                frame_ok = true;
-                cdev->frames_captured++;
-                if (buf.timestamp.tv_sec > 0) {
-                    ts_ns = (uint64_t)buf.timestamp.tv_sec * 1000000000ULL +
-                            (uint64_t)buf.timestamp.tv_usec * 1000ULL;
-                }
-                /* Re-queue buffer back to V4L2 driver ring */
-                (void)xioctl(cdev->v4l2_fd, VIDIOC_QBUF, &buf);
-            }
-        }
+        cb->notify(cb, &shutter);
     }
 
-    camera3_stream_buffer_t out_bufs[REMEIZU_MAX_STREAMS];
-    uint32_t nbufs = request->num_output_buffers;
-    if (nbufs > REMEIZU_MAX_STREAMS) {
-        nbufs = REMEIZU_MAX_STREAMS;
-    }
-
-    for (uint32_t i = 0; i < nbufs; i++) {
-        out_bufs[i] = request->output_buffers[i];
-        if (frame_ok) {
-            if (out_bufs[i].acquire_fence >= 0) {
-                close(out_bufs[i].acquire_fence);
-            }
-            out_bufs[i].acquire_fence = -1;
-            out_bufs[i].release_fence = -1;
-            out_bufs[i].status = CAMERA3_BUFFER_STATUS_OK;
-        } else {
-            out_bufs[i].release_fence = out_bufs[i].acquire_fence;
-            out_bufs[i].acquire_fence = -1;
-            out_bufs[i].status = CAMERA3_BUFFER_STATUS_ERROR;
-        }
-    }
-
-    const camera3_callback_ops_t *cb = cdev->cb_ops;
+    /* Even with valid pixels, no sensor result metadata is available yet. */
+    const camera3_notify_msg_t error = {
+        .type = CAMERA3_MSG_ERROR,
+        .message.error = {
+            .frame_number = request->frame_number,
+            .error_code = copied ? CAMERA3_MSG_ERROR_RESULT : CAMERA3_MSG_ERROR_REQUEST,
+        },
+    };
+    cb->notify(cb, &error);
+    const camera3_capture_result_t result = {
+        .frame_number = request->frame_number,
+        .num_output_buffers = 1,
+        .output_buffers = &out,
+    };
+    cb->process_capture_result(cb, &result);
     pthread_mutex_unlock(&cdev->lock);
-
-    camera3_notify_msg_t msg;
-    memset(&msg, 0, sizeof(msg));
-    if (frame_ok) {
-        msg.type = CAMERA3_MSG_SHUTTER;
-        msg.message.shutter.frame_number = request->frame_number;
-        msg.message.shutter.timestamp = ts_ns;
-    } else {
-        msg.type = CAMERA3_MSG_ERROR;
-        msg.message.error.frame_number = request->frame_number;
-        msg.message.error.error_stream = NULL;
-        msg.message.error.error_code = CAMERA3_MSG_ERROR_REQUEST;
-    }
-    if (cb->notify) {
-        cb->notify(cb, &msg);
-    }
-
-    camera3_capture_result_t res;
-    memset(&res, 0, sizeof(res));
-    res.frame_number = request->frame_number;
-    res.result = frame_ok ? &g_empty_metadata : NULL;
-    res.num_output_buffers = nbufs;
-    res.output_buffers = out_bufs;
-    res.partial_result = frame_ok ? 1U : 0U;
-    if (cb->process_capture_result) {
-        cb->process_capture_result(cb, &res);
-    }
-
     return 0;
 }
 
@@ -990,11 +952,15 @@ static int cam3_flush(const camera3_device_t *dev) {
     }
     struct remeizu_camera_device *cdev = (struct remeizu_camera_device *)dev->priv;
     pthread_mutex_lock(&cdev->lock);
-    cdev->flushing = true;
-    v4l2_stop_streaming_locked(cdev);
-    cdev->flushing = false;
+    /* Requests are synchronous under this lock. Stop and discard queued
+     * frames now, then restart from the last negotiated configuration. */
+    int rc = 0;
+    if (cdev->output) {
+        rc = v4l2_start_streaming_locked(cdev, cdev->output->width, cdev->output->height,
+                                         cdev->desc.yuv_fourcc);
+    }
     pthread_mutex_unlock(&cdev->lock);
-    return 0;
+    return rc;
 }
 
 static camera3_device_ops_t g_camera3_ops = {
