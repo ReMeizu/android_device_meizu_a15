@@ -87,6 +87,7 @@ def check_board(root, board):
     if re.findall(r"\bandroidboot\.hardware=(\S+)", v["BOARD_KERNEL_CMDLINE"]) != [platform]:
         raise ValueError(f"{board}: unexpected boot platform")
     if v["BOARD_MKBOOTIMG_ARGS"].split() != [
+            "--kernel_offset", v["BOARD_KERNEL_OFFSET"],
             "--ramdisk_offset", v["BOARD_RAMDISK_OFFSET"],
             "--second_offset", v["BOARD_SECOND_OFFSET"],
             "--tags_offset", v["BOARD_TAGS_OFFSET"]]:

@@ -50,7 +50,7 @@ PRODUCT_COPY_FILES += \
     device/meizu/common/fstab.remeizu:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.remeizu \
     device/meizu/common/fstab.remeizu:$(TARGET_COPY_OUT_RAMDISK)/fstab.remeizu \
     device/meizu/common/init.remeizu.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.remeizu.rc \
-    device/meizu/common/ueventd.remeizu.rc:$(TARGET_COPY_OUT_VENDOR)/ueventd.rc \
+    device/meizu/common/ueventd.remeizu.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc \
     frameworks/av/services/audiopolicy/config/audio_policy_volumes.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_volumes.xml \
     frameworks/av/services/audiopolicy/config/default_volume_tables.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default_volume_tables.xml \
     frameworks/av/services/audiopolicy/config/r_submix_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/r_submix_audio_policy_configuration.xml \

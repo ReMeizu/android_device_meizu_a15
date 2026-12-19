@@ -4,11 +4,26 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from families import BOARDS, ROOT, check_board, evaluate, inspect, split_image
+from families import BOARDS, MAKE, ROOT, check_board, evaluate, inspect, split_image
 
 
 class FamilyTests(unittest.TestCase):
+    @patch("families.MAKE", "TARGET_COPY_OUT_RAMDISK := ramdisk\n" + MAKE)
+    def test_init_config_paths(self):
+        for board in BOARDS:
+            with self.subTest(board=board):
+                v = evaluate(ROOT, board)
+                suffixes = [arg for arg in v["BOARD_KERNEL_CMDLINE"].split()
+                            if arg.startswith("androidboot.fstab_suffix=")]
+                self.assertEqual(suffixes, ["androidboot.fstab_suffix=remeizu"])
+                copies = v["PRODUCT_COPY_FILES"].split()
+                for dst in ("ramdisk/fstab.remeizu", "vendor/etc/fstab.remeizu"):
+                    self.assertIn("device/meizu/common/fstab.remeizu:" + dst, copies)
+                rules = [entry for entry in copies if entry.endswith("/ueventd.rc")]
+                self.assertEqual(rules, ["device/meizu/common/ueventd.remeizu.rc:vendor/etc/ueventd.rc"])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -17,6 +32,52 @@ class FamilyTests(unittest.TestCase):
             (self.root / board).symlink_to(ROOT / board, target_is_directory=True)
         self.kernels = self.root / "prebuilt-kernel"
         self.kernels.mkdir()
+
+    def test_legacy_load_addresses(self):
+        for board, (family, _) in BOARDS.items():
+            with self.subTest(board=board):
+                values = evaluate(ROOT, board)
+                base = int(values["BOARD_KERNEL_BASE"], 0)
+                offsets = dict(zip(*[iter(values["BOARD_MKBOOTIMG_ARGS"].split())] * 2))
+                expected = {
+                    "kernel": 0x40080000, "second": 0x40f00000,
+                    "ramdisk": 0x44000000 if family == "mt6735" else 0x45000000,
+                    "tags": 0x4e000000 if family == "mt6735" else 0x44000000,
+                }
+                for name, addr in expected.items():
+                    self.assertEqual(base + int(offsets[f"--{name}_offset"], 0), addr)
+
+    def test_partition_names(self):
+        entries = [line.split() for line in (ROOT / "common/fstab.remeizu").read_text().splitlines()
+                   if line.strip() and not line.startswith("#")]
+        table = {row[1]: row for row in entries}
+        self.assertEqual(len(table), len(entries))
+        self.assertEqual(table["/vendor"][0], "/dev/block/by-name/custom")
+        self.assertEqual(table["/misc"][0], "/dev/block/by-name/para")
+        self.assertIn("first_stage_mount", table["/vendor"][4])
+        self.assertNotIn("formattable", table["/data"][4])
+
+    def test_partition_limits(self):
+        # Stock recovery and system capacities in MiB. A smaller product
+        # budget is intentional on the M5c. MX6 has a separate resized layout.
+        limits = {
+            "m2note": (20, 1536), "m5c": (32, 2560), "m5s": (32, 1792),
+            "m3s": (21, 2560), "m6": (32, 2560), "m6t": (64, 4096),
+            "u10": (30, 2560), "m681": (16, 2560), "l681": (16, 2560),
+            "m95": (30, 2560),
+        }
+        self.assertEqual(set(limits), set(BOARDS))
+        for board, (recovery, system) in limits.items():
+            with self.subTest(board=board):
+                values = evaluate(ROOT, board)
+                for part, limit in (("BOOT", 16), ("VENDOR", 512),
+                                    ("RECOVERY", recovery), ("SYSTEM", system)):
+                    size = int(values[f"BOARD_{part}IMAGE_PARTITION_SIZE"])
+                    self.assertGreater(size, 0)
+                    self.assertLessEqual(size, limit * 1024**2)
+                    self.assertEqual(size % 4096, 0)
+                if board == "m95":
+                    self.assertNotIn("BOARD_USERDATAIMAGE_PARTITION_SIZE", values)
 
     def test_roundtrip(self):
         output = self.root / "parts"
@@ -46,7 +107,7 @@ class FamilyTests(unittest.TestCase):
 
     def test_m6_and_m6t_keep_their_boot_parameters(self):
         for board, second, recovery, height in [
-                ("m6", "0x00f00000", "33554432", "1280"),
+                ("m6", "0x00e88000", "33554432", "1280"),
                 ("m6t", "0x00e88000", "67108864", "1440")]:
             v = evaluate(ROOT, board)
             self.assertEqual(v["BOARD_SECOND_OFFSET"], second)

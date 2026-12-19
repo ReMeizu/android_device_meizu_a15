@@ -31,7 +31,7 @@ The SoC column identifies the chip. For example, the M6 reports the
 The profiles describe two levels of reuse. The build shares platform
 settings, while the kernel and DTB are checked independently. The [M6](m6/BoardConfig.mk)
 and [M6T](m6t/BoardConfig.mk) use the same platform file but keep different
-boot offsets and recovery sizes.
+display heights and recovery sizes.
 
 ## Check a family
 
