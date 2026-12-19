@@ -1,30 +1,66 @@
-# Meizu device configurations for Android 15
+![ReMeizu · LineageOS 22.2 device families](https://raw.githubusercontent.com/ReMeizu/.github/main/profile/assets/families.svg)
 
-This experimental LineageOS 22.2 tree pairs ten MediaTek board profiles
-with Linux 6.18. The [common product configuration](common/device-common.mk)
-selects the [HAL sources](hardware/remeizu/Android.bp) in this checkout.
-Each board configuration selects a **prebuilt kernel** with an appended
-device tree from [prebuilt-kernel/](prebuilt-kernel/).
+[Android 15 manifest](https://github.com/ReMeizu/android_local_manifests_meizu/tree/lineage-22.2) · [Board profiles](#board-profiles) · [Check a family](#check-a-family) · [Build](#build-an-image)
 
-The profiles describe build targets. Boot and peripheral support must be
-tested separately on each board. These builds select permissive SELinux
-and development implementations of KeyMint and Gatekeeper. Use dedicated
-test hardware without personal data.
+Ten Meizu boards share [product defaults](common/product-base.mk),
+[device services](common/device-common.mk) and [HAL sources](hardware/remeizu/Android.bp).
+Each product keeps its own display geometry, partition sizes, second-stage
+offset and kernel with an appended device tree (DTB).
+
+> **Experimental builds.** These profiles use permissive SELinux and
+> development implementations of KeyMint and Gatekeeper. Use dedicated
+> test hardware without personal data. Boot and peripherals require
+> separate validation on every board.
 
 ## Board profiles
 
-| Codename | Model | SoC | GPU | Display | DTB |
-|---|---|---|---|---|---|
-| `m5c` | Meizu M5c | MT6737M | Mali-T720 | 720x1280 (320dpi) | `mt6737m-meizu-m5c.dtb` |
-| `m681` | Meizu M3 Note (M681) | MT6755 | Mali-T860 | 1080x1920 (480dpi) | `mt6755-meizu-m681.dtb` |
-| `l681` | Meizu M3 Note (L681) | MT6755 | Mali-T860 | 1080x1920 (480dpi) | `mt6755-meizu-l681.dtb` |
-| `m95` | Meizu MX6 | MT6797 | Mali-T880 | 1080x1920 (480dpi) | `mt6797-meizu-mx6.dtb` |
-| `m5s` | Meizu M5s | MT6753 | Mali-T720 | 720x1280 (320dpi) | `mt6753-meizu-m5s.dtb` |
-| `m2note` | Meizu M2 Note | MT6753 | Mali-T720 | 1080x1920 (480dpi) | `mt6753-meizu-m2note.dtb` |
-| `m6` | Meizu M6 | MT6750 | Mali-T860 | 720x1280 (320dpi) | `mt6750-meizu-m6.dtb` |
-| `m6t` | Meizu M6T | MT6750 | Mali-T860 | 720x1440 (320dpi) | `mt6750-meizu-m6t.dtb` |
-| `m3s` | Meizu M3s | MT6750 | Mali-T860 | 720x1280 (320dpi) | `mt6750-meizu-m3s.dtb` |
-| `u10` | Meizu U10 | MT6750 | Mali-T860 | 720x1280 (320dpi) | `mt6750-meizu-u10.dtb` |
+Platform is the Android boot identifier (`androidboot.hardware`).
+The SoC column identifies the chip. For example, the M6 reports the
+`mt6755` platform and uses an MT6750 device tree.
+
+| Platform | SoC | Profiles | Panel |
+| --- | --- | --- | --- |
+| [mt6755](common/platforms/mt6755.mk) | MT6750 | [M3s](m3s/) · [M6](m6/) · [U10](u10/) | 720 × 1280 |
+| [mt6755](common/platforms/mt6755.mk) | MT6750 | [M6T](m6t/) | 720 × 1440 |
+| [mt6755](common/platforms/mt6755.mk) | MT6755 | M3 Note [M681](m681/) · [L681](l681/) | 1080 × 1920 |
+| [mt6735](common/platforms/mt6735.mk) | MT6753 | [M2 Note](m2note/) | 1080 × 1920 |
+| [mt6735](common/platforms/mt6735.mk) | MT6753 | [M5s](m5s/) | 720 × 1280 |
+| [mt6735](common/platforms/mt6735.mk) | MT6737M | [M5c](m5c/) | 720 × 1280 |
+| [mt6797](common/platforms/mt6797.mk) | MT6797 | [MX6](m95/) · `m95` | 1080 × 1920 |
+
+The profiles describe two levels of reuse. The build shares platform
+settings, while the kernel and DTB are checked independently. The [M6](m6/BoardConfig.mk)
+and [M6T](m6t/BoardConfig.mk) use the same platform file but keep different
+boot offsets and recovery sizes.
+
+## Check a family
+
+Run from the root of this repository with Python 3, GNU Make and `fdtget`
+(from the device tree compiler tools). No Android checkout is required.
+
+```sh
+python3 tools/families.py
+python3 tools/families.py --family mt6755
+python3 -B tools/test_families.py
+```
+
+The [checker](tools/families.py) evaluates local Make settings, verifies
+the lunch choices and compares the embedded DTB's board and SoC with the
+selected product. It also checks the MX6 alias `meizu,mx6` for `m95`.
+
+To inspect the shared kernel payloads, use a **new output directory**:
+
+```sh
+python3 tools/families.py --split ../meizu-parts
+```
+
+The ten [prebuilt images](prebuilt-kernel/) contain two distinct compressed
+Linux kernels and ten DTBs. The checker writes each kernel once, saves each
+DTB alongside `boards.json` and verifies that reassembly reproduces the
+original image SHA-256. The split files are for inspection. Keep using the
+board-specific image for a build.
+
+Each board has its own lunch target. There is no universal installation ZIP.
 
 ## Build an image
 
