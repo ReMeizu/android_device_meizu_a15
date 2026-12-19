@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Check boot headers and partition budgets offline. Never flash the probes."""
+import argparse
+from pathlib import Path
+import shlex
+import struct
+import subprocess
+import sys
+import tempfile
+
+from families import BOARDS, ROOT, check_board, evaluate
+
+
+def image_size(path):
+    """Count expanded Android sparse v1 blocks without writing a raw image."""
+    length = path.stat().st_size
+    with path.open("rb") as stream:
+        header = stream.read(28)
+        if header[:4] != b"\x3a\xff\x26\xed":
+            return length
+        if len(header) != 28:
+            raise ValueError(f"{path}: truncated sparse header")
+        _, major, minor, h, c, block, blocks, chunks, _ = struct.unpack("<I4H4I", header)
+        if (major, minor, h, c) != (1, 0, 28, 12) or not block or block % 4:
+            raise ValueError(f"{path}: unsupported sparse header")
+        count = 0
+        for _ in range(chunks):
+            raw = stream.read(c)
+            if len(raw) != c:
+                raise ValueError(f"{path}: truncated chunk")
+            kind, _, n, total = struct.unpack("<HHII", raw)
+            size = {0xcac1: n * block, 0xcac2: 4, 0xcac3: 0, 0xcac4: 4}.get(kind)
+            if size is None or total != c + size or (kind == 0xcac4 and n):
+                raise ValueError(f"{path}: invalid sparse chunk")
+            count += n
+            stream.seek(size, 1)
+        if count != blocks or stream.tell() != length:
+            raise ValueError(f"{path}: inconsistent sparse extent")
+        return count * block
+
+
+def verify_boot(board, data, kernel, cmdline, probe_size=None):
+    if len(data) < 2048 or data[:8] != b"ANDROID!":
+        raise ValueError(f"{board}: missing boot header")
+    k, ka, rd, ra, sec, sa, ta, page, version = struct.unpack_from("<9I", data, 8)
+    low = BOARDS[board][0] == "mt6735"
+    expected = (0x40080000, 0x44000000 if low else 0x45000000,
+                0x4e000000 if low else 0x44000000, 2048, 0)
+    if ((ka, ra, ta, page, version) != expected or
+            sa not in ((0x40f00000,) if sec else (0, 0x40f00000))):
+        raise ValueError(f"{board}: boot layout mismatch")
+    if probe_size is not None and (sec, rd) != (probe_size, probe_size):
+        raise ValueError(f"{board}: incorrect probe sizes")
+    needed = page + sum((n + page - 1) // page * page for n in (k, rd, sec))
+    if not rd or needed > len(data) or data[page:page+k] != kernel:
+        raise ValueError(f"{board}: truncated image or wrong kernel/DTB")
+    args = (data[64:576] + data[608:1632]).split(b"\0", 1)[0].decode().split()
+    for arg in cmdline.split():
+        key = arg.split("=", 1)[0]
+        if [x for x in args if x.split("=", 1)[0] == key] != [arg]:
+            raise ValueError(f"{board}: missing or conflicting {key}")
+
+
+def check_product(board, product):
+    _, core, dtb = check_board(ROOT, board)
+    v = evaluate(ROOT, board)
+    for part in ("boot", "recovery", "system", "vendor"):
+        path = product / (part + ".img")
+        limit = int(v[f"BOARD_{part.upper()}IMAGE_PARTITION_SIZE"])
+        boot = part in ("boot", "recovery")
+        size = path.stat().st_size if boot else image_size(path)
+        if not 0 < size <= limit:
+            raise ValueError(f"{board}: {part} expanded size {size} outside (0, {limit}]")
+        if boot:
+            verify_boot(board, path.read_bytes(), core + dtb, v["BOARD_KERNEL_CMDLINE"])
+        print(board, part, size, "/", limit, "bytes")
+
+
+def probes(mkbootimg, scratch):
+    with tempfile.TemporaryDirectory(dir=scratch) as out:
+        # Non-empty disposable payloads exercise both addresses in mkbootimg.
+        sentinel = Path(out) / "address-probe"
+        sentinel.write_bytes(b"header test only\n")
+        for board in BOARDS:
+            _, core, dtb = check_board(ROOT, board)
+            v = evaluate(ROOT, board)
+            kernel = ROOT / Path(v["TARGET_PREBUILT_KERNEL"]).relative_to("device/meizu")
+            image = Path(out) / "probe.img"
+            subprocess.run([sys.executable, "-B", mkbootimg, "--header_version", "0",
+                            "--kernel", kernel, "--ramdisk", sentinel, "--second", sentinel,
+                            "--base", v["BOARD_KERNEL_BASE"],
+                            "--pagesize", v["BOARD_KERNEL_PAGESIZE"],
+                            "--cmdline", v["BOARD_KERNEL_CMDLINE"],
+                            *shlex.split(v["BOARD_MKBOOTIMG_ARGS"]), "--output", image],
+                           check=True)
+            verify_boot(board, image.read_bytes(), core + dtb, v["BOARD_KERNEL_CMDLINE"],
+                        sentinel.stat().st_size)
+            print(board, "header probe and kernel+DTB OK")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--mkbootimg", type=Path, help="mkbootimg.py for disposable probes")
+    mode.add_argument("--product-out", type=Path, help="directory with four built images")
+    parser.add_argument("--board", choices=sorted(BOARDS))
+    parser.add_argument("--scratch", type=Path)
+    a = parser.parse_args()
+    if bool(a.product_out) != bool(a.board):
+        parser.error("--board and --product-out must be supplied together")
+    try:
+        if a.product_out:
+            check_product(a.board, a.product_out)
+        else:
+            probes(a.mkbootimg, a.scratch)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))

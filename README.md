@@ -82,6 +82,26 @@ For other products, use the lunch choices in the corresponding
 `AndroidProducts.mk`. See the [M5c configuration](m5c/BoardConfig.mk)
 for an example of image parameters and the selected kernel.
 
+## Check image sizes and boot headers
+
+From the Android root after a build, pass the selected board and its
+product output directory. For example, for M5c run
+
+```bash
+python3 -B device/meizu/tools/check_images.py --board m5c --product-out "$ANDROID_PRODUCT_OUT"
+```
+
+The [inspector](tools/check_images.py) checks the board kernel and appended
+DTB in both boot and recovery, load addresses, command line and partition
+budgets. It counts expanded blocks for sparse system and vendor images.
+Always compare these budgets with the actual GPT. This check cannot
+establish filesystem integrity, OTA destinations or hardware support.
+
+To check the ten header layouts before a platform build, use
+`python3 -B device/meizu/tools/check_images.py --mkbootimg system/tools/mkbootimg/mkbootimg.py`.
+These temporary images contain inert bytes in place of a ramdisk and second
+stage. The tool removes them after inspection.
+
 ## Source coverage
 
 The [Linux 6.18 port](https://github.com/ReMeizu/linux-remeizu) contains
