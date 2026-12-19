@@ -30,6 +30,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -234,6 +235,7 @@ struct remeizu_stream_out {
     struct remeizu_audio_device *adev;
     pthread_mutex_t lock;
     int pcm_fd;
+    int pending_error;
     bool standby;
     bool paused;
     uint32_t sample_rate;
@@ -252,6 +254,7 @@ struct remeizu_stream_in {
     struct remeizu_audio_device *adev;
     pthread_mutex_t lock;
     int pcm_fd;
+    int pending_error;
     bool standby;
     uint32_t sample_rate;
     uint32_t channel_mask;
@@ -387,7 +390,7 @@ static int alsa_open_pcm(const char *dev_path, int open_flags,
                          uint32_t period_frames, uint32_t period_count) {
     int fd = open(dev_path, open_flags | O_CLOEXEC);
     if (fd < 0) {
-        return -1;
+        return -errno;
     }
 
     struct snd_pcm_hw_params hwp;
@@ -412,8 +415,9 @@ static int alsa_open_pcm(const char *dev_path, int open_flags,
                              period_count, period_count);
 
     if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hwp) < 0) {
+        int err = -errno;
         close(fd);
-        return -1;
+        return err;
     }
 
     struct snd_pcm_sw_params swp;
@@ -426,11 +430,11 @@ static int alsa_open_pcm(const char *dev_path, int open_flags,
     swp.silence_threshold = 0;
     swp.silence_size     = 0;
     swp.boundary         = (snd_pcm_uframes_t)(period_frames * period_count);
-    (void)ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &swp);
-
-    if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE, NULL) < 0) {
+    if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &swp) < 0 ||
+        ioctl(fd, SNDRV_PCM_IOCTL_PREPARE, NULL) < 0) {
+        int err = -errno;
         close(fd);
-        return -1;
+        return err;
     }
 
     return fd;
@@ -438,14 +442,19 @@ static int alsa_open_pcm(const char *dev_path, int open_flags,
 
 static int alsa_open_pcm_candidates(const char *const *paths, size_t n_paths,
                                     uint32_t rate, uint32_t channels) {
+    int error = -ENODEV;
     for (size_t i = 0; i < n_paths; i++) {
         int fd = alsa_open_pcm(paths[i], O_RDWR, rate, channels,
                                REMEIZU_PERIOD_FRAMES, REMEIZU_PERIOD_COUNT);
         if (fd >= 0) {
             return fd;
         }
+        /* Missing fallback nodes must not hide an earlier setup failure. */
+        if (error == -ENOENT || error == -ENODEV) {
+            error = fd;
+        }
     }
-    return -1;
+    return error;
 }
 
 static void alsa_update_voice_pcm_locked(struct remeizu_audio_device *adev) {
@@ -478,6 +487,7 @@ static void audio_sleep_us(uint64_t us) {
 struct alsa_fd_ctx {
     int fd;
     bool is_capture;
+    size_t transferred;
 };
 
 static int alsa_fd_xfer(void *ctx, void *buf, size_t frames, size_t *done_frames) {
@@ -492,9 +502,15 @@ static int alsa_fd_xfer(void *ctx, void *buf, size_t frames, size_t *done_frames
     if (ioctl(c->fd, req, &xfer) < 0) {
         return -errno;
     }
-    if (done_frames) {
-        *done_frames = (xfer.result > 0) ? (size_t)xfer.result : frames;
+    if (xfer.result < 0) {
+        return (int)xfer.result;
     }
+    if ((size_t)xfer.result > frames) {
+        return -EIO;
+    }
+    /* A zero result is handled by the bounded retry loop. */
+    *done_frames = (size_t)xfer.result;
+    c->transferred += *done_frames;
     return 0;
 }
 
@@ -513,6 +529,28 @@ static int alsa_fd_resume(void *ctx) {
         return -err;
     }
     return 0;
+}
+
+/* Android returns successful bytes first and reports a late failure on the
+ * next read/write. Keep the error separate from the byte count. */
+static ssize_t alsa_pcm_transfer(int fd, bool capture, void *buffer, size_t frames,
+                                 size_t frame_size, struct remeizu_pcm_recovery_stats *stats,
+                                 int *pending_error) {
+    struct alsa_fd_ctx ctx = { .fd = fd, .is_capture = capture };
+    const struct remeizu_pcm_io_ops ops = {
+        .xfer = alsa_fd_xfer,
+        .prepare = alsa_fd_prepare,
+        .resume = alsa_fd_resume,
+        .ctx = &ctx,
+    };
+    int rc = remeizu_pcm_transfer_with_recovery(&ops, buffer, frames, frame_size, stats);
+    if (rc < 0) {
+        if (!ctx.transferred) {
+            return rc;
+        }
+        *pending_error = rc;
+    }
+    return (ssize_t)(ctx.transferred * frame_size);
 }
 
 /* ============================================================================
@@ -580,9 +618,7 @@ static int out_remove_audio_effect(const struct audio_stream *stream, void *effe
     return 0;
 }
 
-static int out_standby(struct audio_stream *stream) {
-    struct remeizu_stream_out *out = (struct remeizu_stream_out *)stream;
-    pthread_mutex_lock(&out->lock);
+static void out_stop_locked(struct remeizu_stream_out *out) {
     if (!out->standby) {
         if (out->pcm_fd >= 0) {
             (void)ioctl(out->pcm_fd, SNDRV_PCM_IOCTL_DROP, NULL);
@@ -591,7 +627,6 @@ static int out_standby(struct audio_stream *stream) {
         }
         out->standby = true;
         out->paused = false;
-        out->dsp_frames_since_standby = 0;
 
         pthread_mutex_lock(&out->adev->lock);
         if (out->adev->route.active_out_streams > 0) {
@@ -599,6 +634,14 @@ static int out_standby(struct audio_stream *stream) {
         }
         pthread_mutex_unlock(&out->adev->lock);
     }
+}
+
+static int out_standby(struct audio_stream *stream) {
+    struct remeizu_stream_out *out = (struct remeizu_stream_out *)stream;
+    pthread_mutex_lock(&out->lock);
+    out_stop_locked(out);
+    out->pending_error = 0;
+    out->dsp_frames_since_standby = 0;
     pthread_mutex_unlock(&out->lock);
     return 0;
 }
@@ -698,18 +741,26 @@ static int out_flush(struct audio_stream_out *stream) {
 
 static ssize_t out_write(struct audio_stream_out *stream, const void *buffer, size_t bytes) {
     struct remeizu_stream_out *out = (struct remeizu_stream_out *)stream;
-    if (!buffer || bytes == 0) {
+    if (bytes == 0) {
         return 0;
+    }
+    if (!buffer || bytes > SSIZE_MAX || bytes % out->frame_size) {
+        return -EINVAL;
     }
     size_t frames = bytes / out->frame_size;
 
     pthread_mutex_lock(&out->lock);
+    if (out->pending_error) {
+        int err = out->pending_error;
+        out->pending_error = 0;
+        pthread_mutex_unlock(&out->lock);
+        return err;
+    }
     if (out->standby) {
         pthread_mutex_lock(&out->adev->lock);
         remeizu_apply_output_routing(&out->adev->route, &out->adev->mixer_ops);
         bool bt_sco = out->adev->route.bt_sco_active ||
                       ((out->adev->route.out_devices & AUDIO_DEVICE_OUT_ALL_SCO) != 0);
-        out->adev->route.active_out_streams++;
         pthread_mutex_unlock(&out->adev->lock);
 
         if (bt_sco) {
@@ -724,39 +775,42 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer, si
             };
             out->pcm_fd = alsa_open_pcm_candidates(pb_devs, 1, out->sample_rate, REMEIZU_CHANNELS);
         }
+        if (out->pcm_fd < 0) {
+            int err = out->pcm_fd;
+            out->stats.fatal_errors++;
+            pthread_mutex_unlock(&out->lock);
+            return err;
+        }
+        pthread_mutex_lock(&out->adev->lock);
+        out->adev->route.active_out_streams++;
+        pthread_mutex_unlock(&out->adev->lock);
+        out->dsp_frames_since_standby = 0;
         out->standby = false;
         out->paused = false;
     }
 
-    if (out->pcm_fd >= 0) {
-        struct alsa_fd_ctx fctx = { .fd = out->pcm_fd, .is_capture = false };
-        struct remeizu_pcm_io_ops io_ops = {
-            .xfer    = alsa_fd_xfer,
-            .prepare = alsa_fd_prepare,
-            .resume  = alsa_fd_resume,
-            .ctx     = &fctx,
-        };
-        if (remeizu_pcm_transfer_with_recovery(&io_ops, (void *)buffer, frames,
-                                               out->frame_size, &out->stats) < 0) {
-            /* Paced fallback so AudioFlinger thread does not spin on transient HW error */
-            audio_sleep_us((frames * 1000000ULL) / out->sample_rate);
-        }
-    } else {
-        audio_sleep_us((frames * 1000000ULL) / out->sample_rate);
+    ssize_t result = alsa_pcm_transfer(out->pcm_fd, false, (void *)buffer, frames,
+                                       out->frame_size, &out->stats, &out->pending_error);
+    if (result > 0) {
+        size_t done = (size_t)result / out->frame_size;
+        out->written_frames += done;
+        out->dsp_frames_since_standby += done;
     }
-
-    out->written_frames += frames;
-    out->dsp_frames_since_standby += frames;
+    if (result < 0 || out->pending_error) {
+        out_stop_locked(out);
+    }
     pthread_mutex_unlock(&out->lock);
-    return (ssize_t)bytes;
+    return result;
 }
 
 static int out_get_render_position(const struct audio_stream_out *stream, uint32_t *dsp_frames) {
-    const struct remeizu_stream_out *out = (const struct remeizu_stream_out *)stream;
+    struct remeizu_stream_out *out = (struct remeizu_stream_out *)stream;
     if (!dsp_frames) {
         return -EINVAL;
     }
+    pthread_mutex_lock(&out->lock);
     *dsp_frames = (uint32_t)(out->dsp_frames_since_standby & 0xFFFFFFFFULL);
+    pthread_mutex_unlock(&out->lock);
     return 0;
 }
 
@@ -849,9 +903,7 @@ static int in_set_device(struct audio_stream *stream, uint32_t device) {
     return 0;
 }
 
-static int in_standby(struct audio_stream *stream) {
-    struct remeizu_stream_in *in = (struct remeizu_stream_in *)stream;
-    pthread_mutex_lock(&in->lock);
+static void in_stop_locked(struct remeizu_stream_in *in) {
     if (!in->standby) {
         if (in->pcm_fd >= 0) {
             (void)ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_DROP, NULL);
@@ -866,6 +918,13 @@ static int in_standby(struct audio_stream *stream) {
         }
         pthread_mutex_unlock(&in->adev->lock);
     }
+}
+
+static int in_standby(struct audio_stream *stream) {
+    struct remeizu_stream_in *in = (struct remeizu_stream_in *)stream;
+    pthread_mutex_lock(&in->lock);
+    in_stop_locked(in);
+    in->pending_error = 0;
     pthread_mutex_unlock(&in->lock);
     return 0;
 }
@@ -912,19 +971,27 @@ static int in_set_gain(struct audio_stream_in *stream, float gain) {
 
 static ssize_t in_read(struct audio_stream_in *stream, void *buffer, size_t bytes) {
     struct remeizu_stream_in *in = (struct remeizu_stream_in *)stream;
-    if (!buffer || bytes == 0) {
+    if (bytes == 0) {
         return 0;
+    }
+    if (!buffer || bytes > SSIZE_MAX || bytes % in->frame_size) {
+        return -EINVAL;
     }
     size_t frames = bytes / in->frame_size;
 
     pthread_mutex_lock(&in->lock);
+    if (in->pending_error) {
+        int err = in->pending_error;
+        in->pending_error = 0;
+        pthread_mutex_unlock(&in->lock);
+        return err;
+    }
     if (in->standby) {
         pthread_mutex_lock(&in->adev->lock);
         remeizu_apply_input_routing(&in->adev->route, &in->adev->mixer_ops);
         bool bt_mic = in->adev->route.bt_sco_active ||
                       ((in->adev->route.in_devices & AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET) ==
                        AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET);
-        in->adev->route.active_in_streams++;
         pthread_mutex_unlock(&in->adev->lock);
 
         if (bt_mic) {
@@ -941,41 +1008,36 @@ static ssize_t in_read(struct audio_stream_in *stream, void *buffer, size_t byte
             };
             in->pcm_fd = alsa_open_pcm_candidates(cap_devs, 2, in->sample_rate, REMEIZU_CHANNELS);
         }
+        if (in->pcm_fd < 0) {
+            int err = in->pcm_fd;
+            in->stats.fatal_errors++;
+            pthread_mutex_unlock(&in->lock);
+            return err;
+        }
+        pthread_mutex_lock(&in->adev->lock);
+        in->adev->route.active_in_streams++;
+        pthread_mutex_unlock(&in->adev->lock);
         in->standby = false;
     }
 
-    pthread_mutex_lock(&in->adev->lock);
-    bool muted = in->adev->route.mic_mute;
-    pthread_mutex_unlock(&in->adev->lock);
-
-    if (in->pcm_fd >= 0) {
-        uint32_t prev_xruns = in->stats.xrun_recoveries;
-        struct alsa_fd_ctx fctx = { .fd = in->pcm_fd, .is_capture = true };
-        struct remeizu_pcm_io_ops io_ops = {
-            .xfer    = alsa_fd_xfer,
-            .prepare = alsa_fd_prepare,
-            .resume  = alsa_fd_resume,
-            .ctx     = &fctx,
-        };
-        if (remeizu_pcm_transfer_with_recovery(&io_ops, buffer, frames,
-                                               in->frame_size, &in->stats) < 0) {
-            memset(buffer, 0, bytes);
-            in->frames_lost += (uint32_t)frames;
-            audio_sleep_us((frames * 1000000ULL) / in->sample_rate);
-        } else if (in->stats.xrun_recoveries > prev_xruns) {
-            in->frames_lost += (uint32_t)frames;
-        }
+    ssize_t result = alsa_pcm_transfer(in->pcm_fd, true, buffer, frames,
+                                       in->frame_size, &in->stats, &in->pending_error);
+    size_t done = result > 0 ? (size_t)result / in->frame_size : 0;
+    if (done) {
+        pthread_mutex_lock(&in->adev->lock);
+        bool muted = in->adev->route.mic_mute;
+        pthread_mutex_unlock(&in->adev->lock);
         if (muted) {
-            memset(buffer, 0, bytes);
+            memset(buffer, 0, (size_t)result);
         }
-    } else {
-        memset(buffer, 0, bytes);
-        audio_sleep_us((frames * 1000000ULL) / in->sample_rate);
+        in->read_frames += (int64_t)done;
     }
-
-    in->read_frames += (int64_t)frames;
+    if (result < 0 || in->pending_error) {
+        in->frames_lost += (uint32_t)(frames - done);
+        in_stop_locked(in);
+    }
     pthread_mutex_unlock(&in->lock);
-    return (ssize_t)bytes;
+    return result;
 }
 
 static uint32_t in_get_input_frames_lost(struct audio_stream_in *stream) {
