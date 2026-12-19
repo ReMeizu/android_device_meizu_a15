@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Family checks using only this repository, GNU Make and fdtget."""
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from families import BOARDS, MAKE, ROOT, check_board, evaluate, inspect, split_image
+
+
+def fdt(*args):
+    return subprocess.check_output(["fdtget", *args], text=True).split()
 
 
 class FamilyTests(unittest.TestCase):
@@ -54,8 +59,73 @@ class FamilyTests(unittest.TestCase):
         self.assertEqual(len(table), len(entries))
         self.assertEqual(table["/vendor"][0], "/dev/block/by-name/custom")
         self.assertEqual(table["/misc"][0], "/dev/block/by-name/para")
-        self.assertIn("first_stage_mount", table["/vendor"][4])
+        first_stage = {row[1]: row[0] for row in entries if "first_stage_mount" in row[4].split(",")}
+        self.assertEqual(first_stage, {"/system": "/dev/block/by-name/system",
+                                       "/vendor": "/dev/block/by-name/custom"})
         self.assertNotIn("formattable", table["/data"][4])
+
+    def emmc_node(self, board):
+        kernel = ROOT / "prebuilt-kernel" / ("Image.gz-dtb-" + board)
+        dtb = self.root / (board + ".dtb")
+        dtb.write_bytes(split_image(kernel.read_bytes())[1])
+        node = "/mmc@11230000"
+        if node[1:] not in fdt("-l", dtb, "/"):
+            self.assertIn("simple-bus", fdt(dtb, "/soc", "compatible"))
+            self.assertEqual(fdt("-t", "x", dtb, "/soc", "ranges"), [])
+            self.assertNotIn("reg", fdt("-p", dtb, "/soc"))
+            node = "/soc" + node
+        return dtb, node
+
+    def test_boot_device_matches_embedded_emmc(self):
+        # Linux names the platform device <translated reg>.<node name>.
+        # Android retains its parents below /devices/platform/.
+        for board in BOARDS:
+            with self.subTest(board=board):
+                v = evaluate(ROOT, board)
+                dtb, node = self.emmc_node(board)
+                self.assertEqual(fdt(dtb, node, "status"), ["okay"])
+                props = fdt("-p", dtb, node)
+                self.assertIn("non-removable", props)
+                self.assertNotIn("mask", props)
+                self.assertEqual(fdt("-t", "x", dtb, node, "reg")[:2], ["0", "11230000"])
+                device = node[1:].replace("mmc@11230000", "11230000.mmc")
+                selectors = [arg for arg in v["BOARD_KERNEL_CMDLINE"].split()
+                             if arg.partition("=")[0] in ("androidboot.boot_devices",
+                                                          "androidboot.boot_device",
+                                                          "androidboot.boot_part_uuid")]
+                self.assertEqual(selectors, ["androidboot.boot_devices=" + device])
+
+    def test_emmc_pinctrl(self):
+        # mtk-sd requires both states before mmc_add_host(). Resolve their
+        # phandles, since empty groups cannot set up the MSDC0 pinmux.
+        pins = {"mt6735": range(172, 184), "mt6755": range(178, 189),
+                "mt6797": range(114, 126)}
+        for board, (family, _) in BOARDS.items():
+            with self.subTest(board=board):
+                dtb, node = self.emmc_node(board)
+                self.assertIn("pinctrl-names", fdt("-p", dtb, node))
+                states = fdt(dtb, node, "pinctrl-names")
+                bus = node.rpartition("/")[0]
+                pio = bus + ("/pin-controller@10211000" if family == "mt6735"
+                             else "/pinctrl@10005000")
+                groups = [pio + "/" + name for name in fdt("-l", dtb, pio)]
+                refs = [arg for path in groups for arg in (path, "phandle")]
+                handles = fdt("-t", "x", "-d", "0", dtb, *refs)
+                by_handle = dict(zip(handles, groups))
+                for state in ("default", "state_uhs"):
+                    self.assertIn(state, states)
+                    key = "pinctrl-" + str(states.index(state))
+                    handles = fdt("-t", "x", dtb, node, key)
+                    self.assertTrue(handles)
+                    mux = []
+                    for handle in handles:
+                        self.assertNotIn(handle, ("0", "ffffffff"))
+                        self.assertIn(handle, by_handle)
+                        group = by_handle[handle]
+                        for name in fdt("-l", dtb, group):
+                            mux.extend(fdt("-t", "x", dtb, group + "/" + name, "pinmux"))
+                    self.assertCountEqual([int(x, 16) for x in mux],
+                                          [(pin << 8) | 1 for pin in pins[family]], state)
 
     def test_partition_limits(self):
         # Stock recovery and system capacities in MiB. A smaller product

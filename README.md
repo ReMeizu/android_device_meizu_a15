@@ -54,13 +54,28 @@ To inspect the shared kernel payloads, use a **new output directory**:
 python3 tools/families.py --split ../meizu-parts
 ```
 
-The ten [prebuilt images](prebuilt-kernel/) contain two distinct compressed
+The ten [prebuilt images](prebuilt-kernel/) contain three distinct compressed
 Linux kernels and ten DTBs. The checker writes each kernel once, saves each
 DTB alongside `boards.json` and verifies that reassembly reproduces the
 original image SHA-256. The split files are for inspection. Keep using the
 board-specific image for a build.
 
 Each board has its own lunch target. There is no universal installation ZIP.
+
+The MT6750 profiles use Linux `6.18.54-remeizu-mt6750-r1` with per-board
+eMMC settings. M3s and U10 also include USB 2.0 peripheral wiring. This
+build still needs physical validation of storage, USB and display. The
+connectivity modules are separate test artifacts and are not autoloaded.
+
+The boot-device test resolves the eMMC controller and both pinmux states
+in each DTB. For the shared audio HAL, run the offline PCM regression
+test with a host compiler and ALSA UAPI headers.
+
+```sh
+out=$(mktemp -d)
+cc -pthread -O2 -Wall -Wextra -Werror tools/test_hal_audio.c -o "$out/test_hal_audio"
+"$out/test_hal_audio"
+```
 
 ## Build an image
 

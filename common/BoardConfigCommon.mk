@@ -29,6 +29,14 @@ BOARD_KERNEL_PAGESIZE := 2048
 BOARD_FLASH_BLOCK_SIZE := 131072
 BOARD_USES_RECOVERY_AS_BOOT := false
 
+# Android creates global by-name links only for the boot controller.
+# The Linux 6.18 DTBs place eMMC either under /soc or at the root.
+ifneq ($(filter l681 m681 m2note m5c m5s,$(TARGET_DEVICE)),)
+BOARD_KERNEL_CMDLINE += androidboot.boot_devices=soc/11230000.mmc
+else ifneq ($(filter m3s m6 m6t u10 m95,$(TARGET_DEVICE)),)
+BOARD_KERNEL_CMDLINE += androidboot.boot_devices=11230000.mmc
+endif
+
 # Partitions
 BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := ext4
 BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := ext4
