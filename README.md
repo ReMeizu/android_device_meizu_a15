@@ -62,10 +62,13 @@ board-specific image for a build.
 
 Each board has its own lunch target. There is no universal installation ZIP.
 
-The MT6750 profiles use Linux `6.18.54-remeizu-mt6750-r1` with per-board
-eMMC settings. M3s and U10 also include USB 2.0 peripheral wiring. This
-build still needs physical validation of storage, USB and display. The
-connectivity modules are separate test artifacts and are not autoloaded.
+The MT6750 profiles use Linux `6.18.54-remeizu-mt6750-r2` with per-board
+eMMC settings. M3s and U10 include USB 2.0 peripheral wiring and can
+register the framebuffer left by LK on two known panels. Registration
+requires the complete scanout area to be outside Linux RAM. This only
+covers early display output. Hardware validation and a native display
+driver are still needed. The test connectivity modules stay unloaded
+while the MCU and AXI register windows overlap.
 
 The boot-device test resolves the eMMC controller and both pinmux states
 in each DTB. For the shared audio HAL, run the offline PCM regression
@@ -75,6 +78,17 @@ test with a host compiler and ALSA UAPI headers.
 out=$(mktemp -d)
 cc -pthread -O2 -Wall -Wextra -Werror tools/test_hal_audio.c -o "$out/test_hal_audio"
 "$out/test_hal_audio"
+```
+
+The [camera test](tools/test_hal_camera.c) covers NV12 and NV21 copies
+into one YUV output, including plane strides, fences and error handling.
+The mapper and capture source are simulated. Capture metadata and a
+working Android camera provider remain open.
+
+```sh
+out=$(mktemp -d)
+cc -pthread -O2 -Wall -Wextra -Werror tools/test_hal_camera.c -ldl -o "$out/test_hal_camera"
+"$out/test_hal_camera"
 ```
 
 ## Build an image
