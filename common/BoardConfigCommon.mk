@@ -23,6 +23,9 @@ TARGET_BOOTLOADER_BOARD_NAME := remeizu_mainline618
 # Kernel (prebuilt compact Linux 6.18 Image.gz + appended Meizu DTB)
 TARGET_KERNEL_ARCH := arm64
 TARGET_KERNEL_VERSION := 6.18
+# The board supplies its second-stage offset and includes its platform first.
+BOARD_KERNEL_OFFSET := 0x00008000
+BOARD_MKBOOTIMG_ARGS := --ramdisk_offset $(BOARD_RAMDISK_OFFSET) --second_offset $(BOARD_SECOND_OFFSET) --tags_offset $(BOARD_TAGS_OFFSET)
 BOARD_KERNEL_PAGESIZE := 2048
 BOARD_FLASH_BLOCK_SIZE := 131072
 BOARD_USES_RECOVERY_AS_BOOT := false
