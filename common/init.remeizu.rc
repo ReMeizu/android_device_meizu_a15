@@ -13,9 +13,17 @@ on late-fs
 
 on post-fs-data
     mkdir /data/vendor/remeizu 0770 system system
+    mkdir /data/vendor/nvram 0770 radio radio
+    mkdir /data/vendor/nvram/md_cmn 0770 radio radio
+    mkdir /data/vendor/nvram/md 0770 radio radio
     mkdir /data/vendor/wifi 0770 wifi wifi
     mkdir /data/vendor/wifi/wpa 0770 wifi wifi
     mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+    mkdir /data/nvram 0770 radio radio
+    mkdir /data/nvram/md_cmn 0770 radio radio
+    mkdir /data/nvram/md 0770 radio radio
+    mkdir /data/nvcfg 0770 radio radio
+    mkdir /data/md3 0770 radio radio
 
 on boot
     start remeizu_connsys_init
@@ -25,7 +33,6 @@ service remeizu_connsys_init /vendor/bin/remeizu_connsys_init -1
     class main
     user root
     group root system
-    capabilities NET_ADMIN NET_RAW
     oneshot
     disabled
 

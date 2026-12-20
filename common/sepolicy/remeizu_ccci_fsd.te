@@ -3,5 +3,14 @@ type remeizu_ccci_fsd_exec, exec_type, vendor_file_type, file_type;
 
 init_daemon_domain(remeizu_ccci_fsd)
 
+# Legacy modem NVRAM roots (/data/nvram, /data/nvcfg, /data/md3) live under /data/
+# outside /data/vendor/. Use the sanctioned AOSP Treble transitional attribute
+# until remeizu_ccci_fsd migrates to /data/vendor/nvram.
+typeattribute remeizu_ccci_fsd data_between_core_and_vendor_violators;
+
 allow remeizu_ccci_fsd remeizu_ccci_device:chr_file rw_file_perms;
+allow remeizu_ccci_fsd remeizu_nvram_data_file:dir create_dir_perms;
+allow remeizu_ccci_fsd remeizu_nvram_data_file:file create_file_perms;
+allow remeizu_ccci_fsd remeizu_vendor_data_file:dir create_dir_perms;
+allow remeizu_ccci_fsd remeizu_vendor_data_file:file create_file_perms;
 allow remeizu_ccci_fsd vendor_file:file rx_file_perms;

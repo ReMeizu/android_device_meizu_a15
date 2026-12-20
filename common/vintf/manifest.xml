@@ -1,2 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!--
+    Base VINTF device manifest for ReMeizu Android 15 (target-level 8 / shipping API 34).
+    AIDL HAL declarations for selected AOSP/APEX services (composer, allocator, health,
+    lights, power, thermal, usb, vibrator, gatekeeper, keymint, wpa_supplicant, hostapd)
+    are supplied via their own vintf_fragments to avoid duplicate or fabricated entries.
+-->
 <manifest version="1.0" type="device" target-level="8">
 </manifest>

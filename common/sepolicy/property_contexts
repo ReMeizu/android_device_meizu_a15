@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Vendor-namespaced properties (strictly compliant with AOSP check_prop_prefix for API 34+)
+
+persist.vendor.connsys.           u:object_r:vendor_connsys_prop:s0
+vendor.connsys.                   u:object_r:vendor_connsys_prop:s0
+ro.vendor.remeizu.                u:object_r:vendor_remeizu_prop:s0

@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+
+vendor_restricted_prop(vendor_connsys_prop)
+vendor_restricted_prop(vendor_remeizu_prop)

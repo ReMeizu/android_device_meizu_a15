@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Vendor-owned runtime data under /data/vendor/
+type remeizu_vendor_data_file, file_type, data_file_type;
+
+# Legacy MediaTek modem NVRAM paths under /data/ outside /data/vendor/
+# (/data/nvram, /data/nvcfg, /data/md3). AOSP sepolicy_tests
+# (TestCoreDataTypeViolations) requires core_data_file_type for paths
+# directly under /data/.
+type remeizu_nvram_data_file, file_type, data_file_type, core_data_file_type;

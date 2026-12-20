@@ -13,6 +13,8 @@
 
 /dev/ccci_fs        0660   radio  radio
 /dev/ccci2_fs       0660   radio  radio
+/dev/ccci3_fs       0660   radio  radio
+/dev/ccci5_fs       0660   radio  radio
 /dev/ccci_md0       0660   radio  radio
 /dev/ttyC0          0660   radio  radio
 /dev/ccci0          0660   radio  radio

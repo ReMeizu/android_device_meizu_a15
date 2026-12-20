@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Allow vendor_init to create legacy modem NVRAM directories in init.remeizu.rc
+# (on post-fs-data) before remeizu_ccci_fsd starts, avoiding any write to /data root
+# by the daemon itself.
+typeattribute vendor_init data_between_core_and_vendor_violators;
+
+allow vendor_init remeizu_nvram_data_file:dir { create_dir_perms relabelfrom relabelto };
