@@ -172,13 +172,40 @@ static void ril_unsol(int code, void *data, size_t len)
 
 static void set_radio_state(RIL_RadioState st, int notify)
 {
-    if (g_radio_state == st) {
+    RIL_RadioState prev = __atomic_exchange_n(&g_radio_state, st, __ATOMIC_SEQ_CST);
+    if (prev == st) {
         return;
     }
-    g_radio_state = st;
     if (notify) {
         ril_unsol(RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED, NULL, 0);
     }
+}
+
+static void init_recursive_mutex(pthread_mutex_t *mtx)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(mtx, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+static int is_safe_at_token(const char *s, size_t max_len)
+{
+    if (s == NULL) {
+        return 0;
+    }
+    size_t n = strlen(s);
+    if (n > max_len) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c >= 0x7F || c == '"' || c == '\\' || c == ';') {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* Map an AT final result to a RIL error, using the numeric 27.007 codes that
@@ -275,6 +302,7 @@ static RIL_Errno at_to_ril_errno(enum at_result res, int err)
 /* --- tiny CSV scanner shared by the marshalling code --- */
 struct csv {
     const char *p;
+    int ended;
 };
 
 static int csv_next(struct csv *c, char *out, size_t out_size)
@@ -282,12 +310,17 @@ static int csv_next(struct csv *c, char *out, size_t out_size)
     size_t o = 0;
     int quoted = 0;
 
-    if (c->p == NULL) {
+    if (c->p == NULL || c->ended) {
+        if (out && out_size) {
+            out[0] = '\0';
+        }
         return 0;
     }
-    if (*c->p == ',') {
+    while (*c->p == ' ' || *c->p == '\t') {
         c->p++;
-    } else if (*c->p == '\0') {
+    }
+    if (*c->p == '\0') {
+        c->ended = 1;
         if (out && out_size) {
             out[0] = '\0';
         }
@@ -318,6 +351,8 @@ static int csv_next(struct csv *c, char *out, size_t out_size)
     }
     if (*c->p == ',') {
         c->p++;
+    } else {
+        c->ended = 1;
     }
     return 1;
 }
@@ -363,7 +398,7 @@ static const char *payload_after(const char *line, const char *prefix, int len)
 
 int ril_parse_int_field(const char *line, const char *prefix, int *out)
 {
-    struct csv c;
+    struct csv c = { 0 };
     if (line == NULL) {
         return -1;
     }
@@ -572,8 +607,8 @@ static void emit_registration(int request, RIL_Token t, RIL_Errno rc)
     }
 }
 
-/* RIL_SignalStrength_v12: CSV of lte,cdma,evdo,gsm,wcdma,td-scdma. */
-static int build_signal_strength(RIL_SignalStrength_v12 *ss)
+/* RIL_SignalStrength_v10 (AOSP/LineageOS RIL v10..v12 ABI, 56 bytes). */
+static int build_signal_strength(RIL_SignalStrength_v10 *ss)
 {
     struct at_engine *e = rm_modem_engine(g_ril.modem);
     const struct at_signal *sig = remeizu_at_signal_state(e);
@@ -590,45 +625,52 @@ static int build_signal_strength(RIL_SignalStrength_v12 *ss)
     if (ber < 0 || ber > 7) {
         ber = 99;
     }
-    /* CSV order is lte,cdma,evdo,gsm,wcdma,td-scdma; unknown parts go in as
-     * 99 (GSM) or several -1s, never NULL. */
-    ss->LTE_SignalStrength.ssRsrp = (sig != NULL && sig->rsrp_valid) ? sig->rsrp : 0x7FFFFFFF;
-    ss->LTE_SignalStrength.ssRsrq = (sig != NULL && sig->rsrp_valid) ? sig->rsrq : 0x7FFFFFFF;
-    ss->LTE_SignalStrength.ssRssnr =
-        (sig != NULL && sig->ecsq_valid) ? sig->sinr / 10 : 0x7FFFFFFF;
-    ss->LTE_SignalStrength.ssTimingAdvance = 0x7FFFFFFF;
-    {
-        int lte_only = (lte && sig != NULL && sig->rsrp_valid);
-        ss->GW_SignalStrength.signalStrength = lte_only ? 0x7FFFFFFF : rssi;
-        ss->GW_SignalStrength.bitErrorRate = lte_only ? 0x7FFFFFFF : ber;
+    ss->GW_SignalStrength.signalStrength = (lte && sig != NULL && sig->rsrp_valid) ? 99 : rssi;
+    ss->GW_SignalStrength.bitErrorRate = (lte && sig != NULL && sig->rsrp_valid) ? 99 : ber;
+    ss->CDMA_SignalStrength.dbm = -1;
+    ss->CDMA_SignalStrength.ecio = -1;
+    ss->EVDO_SignalStrength.dbm = -1;
+    ss->EVDO_SignalStrength.ecio = -1;
+    ss->EVDO_SignalStrength.signalNoiseRatio = -1;
+
+    /* Per AOSP ril.h: LTE rsrp is positive dBm * -1 (44..140), rsrq is positive dB * -1 (3..20),
+     * rssnr is in 0.1 dB units (-200..+300), and 0x7FFFFFFF denotes unknown. */
+    ss->LTE_SignalStrength.signalStrength = (lte && sig != NULL && sig->valid) ? rssi : 99;
+    if (sig != NULL && sig->rsrp_valid) {
+        int rsrp_pos = (sig->rsrp < 0) ? -sig->rsrp : sig->rsrp;
+        int rsrq_pos = (sig->rsrq < 0) ? -sig->rsrq : sig->rsrq;
+        ss->LTE_SignalStrength.rsrp = (rsrp_pos >= 44 && rsrp_pos <= 140) ? rsrp_pos : 0x7FFFFFFF;
+        ss->LTE_SignalStrength.rsrq = (rsrq_pos >= 3 && rsrq_pos <= 20) ? rsrq_pos : 0x7FFFFFFF;
+    } else {
+        ss->LTE_SignalStrength.rsrp = 0x7FFFFFFF;
+        ss->LTE_SignalStrength.rsrq = 0x7FFFFFFF;
     }
-    ss->GW_SignalStrength.timingAdvance = 0x7FFFFFFF;
-    ss->NR_SignalStrength_rsrp = (tech == RADIO_TECH_NR) ? ss->LTE_SignalStrength.ssRsrp
-                                                         : 0x7FFFFFFF;
-    ss->NR_SignalStrength_rsrq = (tech == RADIO_TECH_NR) ? ss->LTE_SignalStrength.ssRsrq
-                                                         : 0x7FFFFFFF;
-    ss->NR_SignalStrength_rssnr = (tech == RADIO_TECH_NR) ? ss->LTE_SignalStrength.ssRssnr
-                                                          : 0x7FFFFFFF;
+    ss->LTE_SignalStrength.rssnr =
+        (sig != NULL && sig->ecsq_valid) ? sig->sinr : 0x7FFFFFFF;
+    ss->LTE_SignalStrength.cqi = 0x7FFFFFFF;
+    ss->LTE_SignalStrength.timingAdvance = 0x7FFFFFFF;
+    ss->TD_SCDMA_SignalStrength.rscp = 0x7FFFFFFF;
     return 0;
 }
 
 static void emit_signal_strength(RIL_Token t)
 {
-    RIL_SignalStrength_v12 ss;
+    RIL_SignalStrength_v10 ss;
 
     (void)build_signal_strength(&ss);
     ril_complete(t, RIL_E_SUCCESS, &ss, sizeof(ss));
 }
 
-/* RIL_REQUEST_GET_CURRENT_CALLS: RIL_Call_v6 array (v5 keeps the plain array). */
+/* RIL_REQUEST_GET_CURRENT_CALLS: "response" must be a "const RIL_Call **"
+ * (array of pointers to RIL_Call, length = n * sizeof(RIL_Call *)). */
 static void emit_calls(RIL_Token t, const struct ril_request_ctx *req_ctx, int version)
 {
     struct at_engine *e = rm_modem_engine(g_ril.modem);
     struct at_call parsed[8];
     int n = 0;
     RIL_Call *calls;
-    size_t sz;
-    int out = 0;
+    RIL_Call **ptrs;
+    (void)version;
 
     if (req_ctx != NULL) {
         for (int i = 0; i < req_ctx->nlines && n < 8; i++) {
@@ -654,15 +696,17 @@ static void emit_calls(RIL_Token t, const struct ril_request_ctx *req_ctx, int v
         ril_complete(t, RIL_E_SUCCESS, NULL, 0);
         return;
     }
-    sz = (size_t)n * (version >= 5 ? sizeof(RIL_Call) : sizeof(void *));
-    calls = calloc(1, sz);
-    if (calls == NULL) {
+    calls = calloc((size_t)n, sizeof(RIL_Call));
+    ptrs = calloc((size_t)n, sizeof(RIL_Call *));
+    if (calls == NULL || ptrs == NULL) {
+        free(calls);
+        free(ptrs);
         ril_complete(t, RIL_E_NO_MEMORY, NULL, 0);
         return;
     }
     for (int i = 0; i < n; i++) {
         const struct at_call *c = &parsed[i];
-        RIL_Call *rc;
+        RIL_Call *rc = &calls[i];
         int state;
 
         switch (c->stat) {
@@ -685,35 +729,29 @@ static void emit_calls(RIL_Token t, const struct ril_request_ctx *req_ctx, int v
                 state = RIL_CALL_ACTIVE;
                 break;
         }
-        if (version >= 5) {
-            rc = &calls[out];
-            rc->state = state;
-            rc->index = c->id;
-            rc->toa = c->type;
-            rc->isMpty = c->mpty ? 1 : 0;
-            rc->isMT = c->dir ? 1 : 0;
-            rc->als = 0;
-            rc->isVoice = (c->mode == 0) ? 1 : 0;
-            rc->isVoicePrivacy = 0;
-            /* The string pointers must stay valid until the callback returns
-             * (the framework copies them), so they are heap owned here. */
-            rc->number = strdup(c->number);
-            rc->name = strdup(c->alpha);
-            rc->numberPresentation = c->number[0] ? 0 : 2; /* ALLOWED / RESTRICTED */
-            rc->namePresentation = 0;
-            rc->uusInfo = NULL;
-        } else {
-            ((void **)calls)[out] = (void *)(uintptr_t)(i + 1);
-        }
-        out++;
+        rc->state = state;
+        rc->index = c->id;
+        rc->toa = c->type;
+        rc->isMpty = c->mpty ? 1 : 0;
+        rc->isMT = c->dir ? 1 : 0;
+        rc->als = 0;
+        rc->isVoice = (c->mode == 0) ? 1 : 0;
+        rc->isVoicePrivacy = 0;
+        /* The string pointers must stay valid until the callback returns
+         * (the framework copies them), so they are heap owned here. */
+        rc->number = strdup(c->number);
+        rc->name = strdup(c->alpha);
+        rc->numberPresentation = c->number[0] ? 0 : 2; /* ALLOWED / UNKNOWN */
+        rc->namePresentation = 0;
+        rc->uusInfo = NULL;
+        ptrs[i] = rc;
     }
-    ril_complete(t, RIL_E_SUCCESS, calls, (size_t)out * (version >= 5 ? sizeof(RIL_Call) : sizeof(void *)));
-    if (version >= 5) {
-        for (int i = 0; i < out; i++) {
-            free(calls[i].number);
-            free(calls[i].name);
-        }
+    ril_complete(t, RIL_E_SUCCESS, ptrs, (size_t)n * sizeof(RIL_Call *));
+    for (int i = 0; i < n; i++) {
+        free(calls[i].number);
+        free(calls[i].name);
     }
+    free(ptrs);
     free(calls);
 }
 
@@ -803,11 +841,25 @@ static int is_hex_digit(char ch)
     return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
 }
 
+static int hex_val(char ch)
+{
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+        return ch - 'a' + 10;
+    }
+    if (ch >= 'A' && ch <= 'F') {
+        return ch - 'A' + 10;
+    }
+    return -1;
+}
+
 /* "+CSIM: <len>,\"<hex>\"" / "+CGLA: ...": return the hex body. Some basebands
  * quote the APDU and use ';' for the F nibble (TS 27.007), so normalise. */
 static int parse_csim(const char *line, char *out, size_t out_size)
 {
-    struct csv c;
+    struct csv c = { 0 };
     char len[16];
     char hex[1200];
     size_t o = 0;
@@ -830,17 +882,53 @@ static int parse_csim(const char *line, char *out, size_t out_size)
     return o > 0 ? 0 : -1;
 }
 
+/* Convert a raw "+CSIM"/"CGLA" hex response (data + SW1 + SW2) into AOSP
+ * RIL_SIM_IO_Response. Caller must free resp->simResponse. */
+static int parse_apdu_response(const char *line, RIL_SIM_IO_Response *resp)
+{
+    char hex[1200];
+    size_t n;
+    int sw1, sw2;
+
+    if (resp == NULL || parse_csim(line, hex, sizeof(hex)) != 0) {
+        return -1;
+    }
+    n = strlen(hex);
+    if (n < 4 || (n % 2) != 0) {
+        return -1;
+    }
+    sw1 = (hex_val(hex[n - 4]) << 4) | hex_val(hex[n - 3]);
+    sw2 = (hex_val(hex[n - 2]) << 4) | hex_val(hex[n - 1]);
+    if (sw1 < 0 || sw2 < 0) {
+        return -1;
+    }
+    size_t body_len = n - 4;
+    char *body = calloc(body_len + 1, 1);
+    if (body == NULL) {
+        return -1;
+    }
+    if (body_len > 0) {
+        memcpy(body, hex, body_len);
+    }
+    body[body_len] = '\0';
+    memset(resp, 0, sizeof(*resp));
+    resp->sw1 = sw1;
+    resp->sw2 = sw2;
+    resp->simResponse = body;
+    return 0;
+}
+
 /* AT+CRSM reply: "+CRSM: <sw1>,<sw2>[,\"<hex>\"]". */
 static int parse_crsm_v6(const char *line, RIL_SIM_IO_Response *resp)
 {
-    struct csv c;
+    struct csv c = { 0 };
     int sw1 = -1;
     int sw2 = -1;
     char hex[1200] = "";
     char *body;
     size_t o = 0;
 
-    if (line == NULL) {
+    if (line == NULL || resp == NULL) {
         return -1;
     }
     c.p = payload_after(line, "+CRSM", 5);
@@ -869,13 +957,24 @@ static int parse_crsm_v6(const char *line, RIL_SIM_IO_Response *resp)
     return 0;
 }
 
+int ril_parse_crsm(const char *line, struct RIL_SIM_IO_Response *resp, char **payload)
+{
+    if (parse_crsm_v6(line, resp) != 0) {
+        return -1;
+    }
+    if (payload != NULL) {
+        *payload = resp->simResponse;
+    }
+    return 0;
+}
+
 /* Completion builders defined further down, once the request handlers are. */
 static void complete_smsc(RIL_Token t, RIL_Errno rc, const struct ril_request_ctx *c);
 static void complete_clir(RIL_Token t, RIL_Errno rc, const struct ril_request_ctx *c);
 static void complete_cops_mode(RIL_Token t, RIL_Errno rc, const struct ril_request_ctx *c);
 static void complete_available_networks(RIL_Token t, RIL_Errno rc,
                                         const struct ril_request_ctx *c);
-static void complete_call_forward(RIL_Token t, RIL_Errno rc, const struct ril_request_ctx *c);
+static void complete_call_waiting(RIL_Token t, RIL_Errno rc, const struct ril_request_ctx *c);
 
 /* First intermediate line of the pending request whose prefix matches. */
 static const char *ctx_line(const struct ril_request_ctx *c, const char *prefix)
@@ -982,7 +1081,7 @@ static void emit_data_response(RIL_Token t, RIL_Errno rc)
     len = ril_data_build_response(g_ril.data, buf, cap);
     if (len == 0) {
         free(buf);
-        ril_complete(t, RIL_E_NO_MEMORY, NULL, 0);
+        ril_complete(t, RIL_E_SUCCESS, NULL, 0);
         return;
     }
     ril_complete(t, RIL_E_SUCCESS, buf, len);
@@ -1021,7 +1120,6 @@ static void on_at_final(void *ctx, int slot, enum at_result res, int err)
         case RIL_REQUEST_GET_IMEISV:
         case RIL_REQUEST_BASEBAND_VERSION: {
             char value[128];
-            char *vp;
 
             if (p->request == RIL_REQUEST_GET_IMEI || p->request == RIL_REQUEST_GET_IMEISV) {
                 ctx_payload(p->ctx, "+CGSN", value, sizeof(value));
@@ -1038,14 +1136,15 @@ static void on_at_final(void *ctx, int slot, enum at_result res, int err)
             if (rc == RIL_E_SUCCESS) {
                 if (p->request == RIL_REQUEST_GET_IMSI) {
                     copy_str(g_ril.imsi, sizeof(g_ril.imsi), value);
-                } else if (p->request == RIL_REQUEST_GET_IMEI ||
-                           p->request == RIL_REQUEST_GET_IMEISV) {
+                } else if (p->request == RIL_REQUEST_GET_IMEI) {
                     copy_str(g_ril.imei, sizeof(g_ril.imei), value);
+                } else if (p->request == RIL_REQUEST_GET_IMEISV) {
+                    copy_str(g_ril.imeisv, sizeof(g_ril.imeisv), value);
                 } else {
                     copy_str(g_ril.baseband, sizeof(g_ril.baseband), value);
                 }
-                vp = value;
-                ril_complete(p->token, RIL_E_SUCCESS, &vp, sizeof(vp));
+                /* AOSP libril expects a direct "const char *" C string here. */
+                ril_complete(p->token, RIL_E_SUCCESS, value, strlen(value) + 1);
             } else {
                 ril_complete(p->token, rc, NULL, 0);
             }
@@ -1143,13 +1242,14 @@ static void on_at_final(void *ctx, int slot, enum at_result res, int err)
         }
         case RIL_REQUEST_SIM_TRANSMIT_APDU_BASIC:
         case RIL_REQUEST_SIM_TRANSMIT_APDU_CHANNEL: {
-            char hex[600];
-            char *hp = hex;
+            RIL_SIM_IO_Response resp;
             const char *line = ctx_line(p->ctx, p->request == RIL_REQUEST_SIM_TRANSMIT_APDU_BASIC
                                                     ? "+CSIM"
                                                     : "+CGLA");
-            if (rc == RIL_E_SUCCESS && parse_csim(line, hex, sizeof(hex)) == 0) {
-                ril_complete(p->token, RIL_E_SUCCESS, &hp, sizeof(hp));
+            memset(&resp, 0, sizeof(resp));
+            if (rc == RIL_E_SUCCESS && parse_apdu_response(line, &resp) == 0) {
+                ril_complete(p->token, RIL_E_SUCCESS, &resp, sizeof(resp));
+                free(resp.simResponse);
             } else {
                 ril_complete(p->token, rc == RIL_E_SUCCESS ? RIL_E_GENERIC_FAILURE : rc, NULL, 0);
             }
@@ -1174,18 +1274,27 @@ static void on_at_final(void *ctx, int slot, enum at_result res, int err)
             break;
         }
         case RIL_REQUEST_SETUP_DATA_CALL: {
-            if (rc == RIL_E_SUCCESS) {
-                /* The AT sequence is "CGDCONT;CGACT;CGACT?;CGPADDR;CGCONTRDP".
-                 * CGACT? tells whether the context really came up; stuck
-                 * contexts (200 "OK, still activating") are the usual reason
-                 * for a "connected but no data" report. */
-                const char *act = ctx_line(p->ctx, "+CGACT");
-                if (act != NULL && strncmp(act, "+CGACT: ", 8) == 0) {
-                    const char *comma = strchr(act + 8, ',');
-                    int active = (comma != NULL) ? atoi(comma + 1) : 0;
-                    if (active != 1) {
-                        rc = RIL_E_GENERIC_FAILURE;
+            if (rc == RIL_E_SUCCESS && p->ctx != NULL) {
+                /* Scan all "+CGACT: <cid>,<state>" lines for our requested CID
+                 * (p->aux) so an inactive unrelated CID does not fail us. */
+                int saw_cid = 0;
+                int cid_active = 0;
+                for (int i = 0; i < p->ctx->nlines; i++) {
+                    const char *l = p->ctx->lines[i];
+                    if (strncmp(l, "+CGACT", 6) != 0) {
+                        continue;
                     }
+                    struct csv c = { 0 };
+                    int cid = -1, active = 0;
+                    c.p = payload_after(l, "+CGACT", 6);
+                    if (csv_int(&c, &cid) && csv_int(&c, &active) && cid == p->aux) {
+                        saw_cid = 1;
+                        cid_active = active;
+                        break;
+                    }
+                }
+                if (saw_cid && cid_active != 1) {
+                    rc = RIL_E_GENERIC_FAILURE;
                 }
             }
             if (rc == RIL_E_SUCCESS) {
@@ -1215,7 +1324,7 @@ static void on_at_final(void *ctx, int slot, enum at_result res, int err)
             complete_available_networks(p->token, rc, p->ctx);
             break;
         case RIL_REQUEST_QUERY_CALL_WAITING:
-            complete_call_forward(p->token, rc, p->ctx);
+            complete_call_waiting(p->token, rc, p->ctx);
             break;
         case RIL_REQUEST_SET_UNSOLICITED_RESPONSE_FILTER:
             /* Always answer: rild calls this before anything else and treats a
@@ -1233,13 +1342,11 @@ static void on_at_final(void *ctx, int slot, enum at_result res, int err)
 /* URC dispatch                                                              */
 /* ------------------------------------------------------------------------- */
 
-/* RIL_UNSOL_RESPONSE_NEW_SMS takes ONE string pointer: the TPDU as hex, with
- * no SMSC prefix. The engine already validated the framing, so a TPDU we hand
- * over will decode in frameworks/base. A status report goes to its own URC. */
+/* RIL_UNSOL_RESPONSE_NEW_SMS takes a direct "const char *" hex PDU string
+ * (per AOSP ril.h / libril newSmsInd). Status reports go to their own URC. */
 static void on_modem_sms(void *ctx, const struct at_sms *sms)
 {
     struct ril_sms_result r;
-    char *pdu;
     (void)ctx;
 
     if (sms == NULL || ril_sms_parse_tpdu(sms->pdu, &r) != 0) {
@@ -1248,44 +1355,35 @@ static void on_modem_sms(void *ctx, const struct at_sms *sms)
         return;
     }
     if (r.has_status_report) {
-        pdu = r.status_report_hex;
-        ril_unsol(RIL_UNSOL_RESPONSE_NEW_SMS_STATUS_REPORT, &pdu, sizeof(pdu));
+        ril_unsol(RIL_UNSOL_RESPONSE_NEW_SMS_STATUS_REPORT, r.status_report_hex,
+                  strlen(r.status_report_hex) + 1);
         return;
     }
-    pdu = r.pdu_hex;
-    ril_unsol(RIL_UNSOL_RESPONSE_NEW_SMS, &pdu, sizeof(pdu));
+    ril_unsol(RIL_UNSOL_RESPONSE_NEW_SMS, r.pdu_hex, strlen(r.pdu_hex) + 1);
     g_ril.sms_ack_pending = 1;
 }
 
-/* RIL_UNSOL_ON_USSD: { <status>, <text>, <dcs> }. */
+/* RIL_UNSOL_ON_USSD: { <status>, <text> } (2 strings per AOSP ril.h). */
 static void on_modem_ussd(void *ctx, const struct at_ussd *ussd)
 {
     char status[8];
-    char dcs[8];
-    char *resp[3];
+    char *resp[2];
     (void)ctx;
 
     snprintf(status, sizeof(status), "%d", ussd->status);
-    snprintf(dcs, sizeof(dcs), "%d", ussd->dcs);
     resp[0] = status;
     resp[1] = (char *)ussd->text;
-    resp[2] = dcs;
     ril_unsol(RIL_UNSOL_ON_USSD, resp, sizeof(resp));
 }
 
-/* An MT call is being set up. Android 10+ does not ring on
- * CALL_STATE_CHANGED alone; RIL_UNSOL_CALL_RING { type, mode } is required. */
+/* An MT call is being set up. Per AOSP ril.h / libril callRingInd, GSM
+ * RIL_UNSOL_CALL_RING MUST pass NULL/0 (non-NULL is parsed as CDMA record). */
 static void on_modem_call_state(void *ctx)
 {
-    char *ring[2];
-    static char k_type[] = "1"; /* RIL_CALL_RING_TYPE_MT    */
-    static char k_mode[] = "1"; /* RIL_CALL_RING_MODE_VOICE */
     (void)ctx;
 
-    ring[0] = k_type;
-    ring[1] = k_mode;
     ril_unsol(RIL_UNSOL_RESPONSE_CALL_STATE_CHANGED, NULL, 0);
-    ril_unsol(RIL_UNSOL_CALL_RING, ring, sizeof(ring));
+    ril_unsol(RIL_UNSOL_CALL_RING, NULL, 0);
 }
 
 static void on_modem_registration(void *ctx)
@@ -1315,7 +1413,7 @@ static void on_modem_sim_status(void *ctx)
 
 static void on_modem_signal(void *ctx)
 {
-    RIL_SignalStrength_v12 ss;
+    RIL_SignalStrength_v10 ss;
     (void)ctx;
 
     build_signal_strength(&ss);
@@ -1328,8 +1426,8 @@ static void on_modem_unknown_urc(void *ctx, const char *line)
     RIL_LOGD("unhandled URC: %s", line);
 }
 
-/* NITZ. Android wants "<yy/MM/dd,hh:mm:ss<tz>[,<dst>]" where dst is 0/1 or 2
- * ("unknown") from +CTZE. */
+/* NITZ. Android wants a direct "const char *" "<yy/MM/dd,hh:mm:ss<tz>[,<dst>]"
+ * where dst is 0/1 or 2 ("unknown") from +CTZE. */
 static void on_modem_time(void *ctx, const struct at_time_report *t)
 {
     char out[128];
@@ -1337,7 +1435,6 @@ static void on_modem_time(void *ctx, const struct at_time_report *t)
     const char *ts;
     const char *comma;
     size_t n;
-    char *p;
     (void)ctx;
 
     if (t == NULL || t->timestamp[0] == '\0') {
@@ -1355,8 +1452,7 @@ static void on_modem_time(void *ctx, const struct at_time_report *t)
     } else {
         snprintf(out, sizeof(out), "%s,2", ts);
     }
-    p = out;
-    ril_unsol(RIL_UNSOL_NITZ_TIME_RECEIVED, &p, sizeof(p));
+    ril_unsol(RIL_UNSOL_NITZ_TIME_RECEIVED, out, strlen(out) + 1);
 }
 
 /* The modem session became ready (or lost readiness: reset, port error). */
@@ -1423,11 +1519,17 @@ static void submit_full(RIL_Token t, int request, const char *cmd, const char *b
                         int aux, long long timeout_ms)
 {
     struct at_engine *e = rm_modem_engine(g_ril.modem);
+    struct ril_request_ctx *rctx;
     struct ril_pending *p;
     int slot;
 
     if (e == NULL) {
         ril_complete(t, RIL_E_RADIO_NOT_AVAILABLE, NULL, 0);
+        return;
+    }
+    rctx = calloc(1, sizeof(*rctx));
+    if (rctx == NULL) {
+        ril_complete(t, RIL_E_NO_MEMORY, NULL, 0);
         return;
     }
     if (body != NULL) {
@@ -1436,6 +1538,7 @@ static void submit_full(RIL_Token t, int request, const char *cmd, const char *b
         slot = remeizu_at_send(e, cmd, NULL);
     }
     if (slot < 0 || slot >= AT_MAX_PENDING) {
+        free(rctx);
         RIL_LOGE("no free AT slot for request %d (%s)", request, cmd);
         ril_complete(t, RIL_E_REQUEST_RATE_LIMITED, NULL, 0);
         return;
@@ -1446,13 +1549,8 @@ static void submit_full(RIL_Token t, int request, const char *cmd, const char *b
     p->slot = slot;
     p->aux = aux;
     p->deadline_ms = now_ms() + timeout_ms;
-    p->ctx = calloc(1, sizeof(*p->ctx));
-    if (p->ctx == NULL) {
-        remeizu_at_cancel(e, slot);
-        ril_complete(t, RIL_E_NO_MEMORY, NULL, 0);
-        return;
-    }
-    p->ctx->pending = p;
+    p->ctx = rctx;
+    rctx->pending = p;
     remeizu_at_slot_mark(e, slot, (uintptr_t)p);
 }
 
@@ -1499,14 +1597,15 @@ static void req_enter_sim_pin(int request, void *data, size_t datalen, RIL_Token
     if (datalen >= 2 * sizeof(char *)) {
         pin2 = ((char **)data)[1];
     }
-    if (pin == NULL || strlen(pin) == 0 || strlen(pin) > 8 ||
-        (pin2 != NULL && strlen(pin2) > 8)) {
+    if (pin == NULL || pin[0] == '\0' || !is_safe_at_token(pin, 8) ||
+        (pin2 != NULL && !is_safe_at_token(pin2, 8))) {
         ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
         return;
     }
-    /* ENTER_SIM_PIN2 carries only PIN2; ENTER_SIM_PIN may carry both, and
-     * every other variant is a plain single-string argument. */
-    if (request == RIL_REQUEST_ENTER_SIM_PIN && pin2 != NULL && pin2[0] != '\0') {
+    /* ENTER_SIM_PUK / ENTER_SIM_PUK2 carry { puk, newPin }; send both to +CPIN. */
+    if ((request == RIL_REQUEST_ENTER_SIM_PUK || request == RIL_REQUEST_ENTER_SIM_PUK2 ||
+         request == RIL_REQUEST_ENTER_SIM_PIN) &&
+        pin2 != NULL && pin2[0] != '\0') {
         snprintf(cmd, sizeof(cmd), "AT+CPIN=\"%s\",\"%s\"", pin, pin2);
     } else {
         snprintf(cmd, sizeof(cmd), "AT+CPIN=\"%s\"", pin);
@@ -1598,22 +1697,23 @@ static void req_send_sms(int request, void *data, size_t datalen, RIL_Token t)
         }
         mr = ((const int *)data)[0];
         pdu = ((char **)data)[2];
-    } else {
-        /* RIL_SMS_WriteArgs { int status; char *pdu; char *smscPdu; } */
+    } else if (datalen == 2 * sizeof(char *)) {
+        /* Standard AOSP RIL_REQUEST_SEND_SMS: const char *data[2] = { smsc, pdu }. */
+        pdu = ((char *const *)data)[1];
+    } else if (datalen >= sizeof(RIL_SMS_WriteArgs)) {
+        /* Legacy fallback: RIL_SMS_WriteArgs { int status; char *pdu; char *smsc; }. */
         RIL_SMS_WriteArgs args;
-        if (datalen < sizeof(args)) {
-            ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
-            return;
-        }
         memcpy(&args, data, sizeof(args));
         pdu = args.pdu;
-        if (pdu != NULL && strlen(pdu) > 2) {
-            unsigned int b;
-            if (sscanf(pdu, "%2x", &b) == 1 && (b & 0x03) == 1 && (b & 0x20) == 0) {
-                /* TP-MR follows the first octet. */
-                if (sscanf(pdu + 2, "%2x", &b) == 1) {
-                    mr = (int)b;
-                }
+    } else {
+        ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
+        return;
+    }
+    if (mr < 0 && pdu != NULL && strlen(pdu) >= 4) {
+        unsigned int b;
+        if (sscanf(pdu, "%2x", &b) == 1 && (b & 0x03) == 1) {
+            if (sscanf(pdu + 2, "%2x", &b) == 1) {
+                mr = (int)b;
             }
         }
     }
@@ -1717,6 +1817,19 @@ static void req_set_mute(void *data, size_t datalen, RIL_Token t)
     submit(t, RIL_REQUEST_SET_MUTE, cmd, RIL_T_FAST);
 }
 
+static int is_hex_string(const char *s)
+{
+    if (s == NULL) {
+        return 0;
+    }
+    for (; *s != '\0'; s++) {
+        if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f') || (*s >= 'A' && *s <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void req_sim_io(void *data, size_t datalen, RIL_Token t)
 {
     const struct RIL_SIM_IO_Request *rq;
@@ -1729,7 +1842,7 @@ static void req_sim_io(void *data, size_t datalen, RIL_Token t)
     }
     rq = (const struct RIL_SIM_IO_Request *)data;
     if (rq->path != NULL && rq->path[0] != '\0') {
-        if (strlen(rq->path) > 190) {
+        if (!is_hex_string(rq->path) || strlen(rq->path) > 190) {
             ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
             return;
         }
@@ -1738,6 +1851,10 @@ static void req_sim_io(void *data, size_t datalen, RIL_Token t)
         snprintf(path, sizeof(path), ",\"\"");
     }
     if (rq->data != NULL && rq->data[0] != '\0') {
+        if (!is_hex_string(rq->data) || strlen(rq->data) > 300) {
+            ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
+            return;
+        }
         snprintf(cmd, sizeof(cmd), "AT+CRSM=%d,%d,%d,%d,%d,\"%s\"%s", rq->command,
                  rq->fileid, rq->p1, rq->p2, rq->p3, rq->data, path);
     } else {
@@ -1745,19 +1862,6 @@ static void req_sim_io(void *data, size_t datalen, RIL_Token t)
                  rq->p1, rq->p2, rq->p3, path);
     }
     submit(t, RIL_REQUEST_SIM_IO, cmd, RIL_T_SLOW);
-}
-
-static int is_hex_string(const char *s)
-{
-    if (s == NULL) {
-        return 0;
-    }
-    for (; *s != '\0'; s++) {
-        if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f') || (*s >= 'A' && *s <= 'F'))) {
-            return 0;
-        }
-    }
-    return 1;
 }
 
 static void req_open_channel(void *data, size_t datalen, RIL_Token t)
@@ -1875,9 +1979,6 @@ static void req_setup_data_call(void *data, size_t datalen, RIL_Token t)
 {
     struct ril_data_setup setup;
     const int *ints;
-    char **args;
-    size_t base;
-    int num;
     int rc;
 
     memset(&setup, 0, sizeof(setup));
@@ -1886,79 +1987,97 @@ static void req_setup_data_call(void *data, size_t datalen, RIL_Token t)
         return;
     }
     ints = (const int *)data;
-    if (ints[0] != RIL_SETUP_DATA_CALL_VERSION) {
-        RIL_LOGE("SETUP_DATA_CALL version %d unsupported", ints[0]);
-        ril_complete(t, RIL_E_MODE_NOT_SUPPORTED, NULL, 0);
-        return;
-    }
-    num = ints[1];
-    base = 2 * sizeof(int);
-    if (num < 1 || num > RIL_SETUP_DATA_CALL_PARAMS) {
-        ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
-        return;
-    }
-    if (datalen == base + sizeof(char **) && num > 1) {
-        args = *(char ***)((uint8_t *)data + base);
-        if (args == NULL) {
+    if (ints[0] == RIL_SETUP_DATA_CALL_VERSION &&
+        ints[1] >= 1 && ints[1] <= RIL_SETUP_DATA_CALL_PARAMS) {
+        /* Legacy v11 struct layout: { int version=11, int num, char *args[] }. */
+        int num = ints[1];
+        size_t base = 2 * sizeof(int);
+        char **args;
+        if (datalen == base + sizeof(char **) && num > 1) {
+            args = *(char ***)((uint8_t *)data + base);
+            if (args == NULL) {
+                ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
+                return;
+            }
+        } else if (datalen >= base + (size_t)num * sizeof(char *)) {
+            args = (char **)((uint8_t *)data + base);
+        } else {
             ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
             return;
         }
-    } else if (datalen >= base + (size_t)num * sizeof(char *)) {
-        args = (char **)((uint8_t *)data + base);
+        for (int i = 0; i < num; i++) {
+            const char *v = (args[i] != NULL) ? args[i] : "";
+            switch (i) {
+                case RIL_DATA_PARAM_PROFILE:
+                    setup.profile = atoi(v);
+                    break;
+                case RIL_DATA_PARAM_APN:
+                    snprintf(setup.apn, sizeof(setup.apn), "%s", v);
+                    break;
+                case RIL_DATA_PARAM_PROTOCOL:
+                    snprintf(setup.protocol, sizeof(setup.protocol), "%s", v[0] ? v : "IP");
+                    break;
+                case RIL_DATA_PARAM_USERNAME:
+                    snprintf(setup.username, sizeof(setup.username), "%s", v);
+                    break;
+                case RIL_DATA_PARAM_PASSWORD:
+                    snprintf(setup.password, sizeof(setup.password), "%s", v);
+                    break;
+                default:
+                    break;
+            }
+        }
+    } else if (datalen >= 3 * sizeof(char *) && (datalen % sizeof(char *)) == 0) {
+        /* Standard AOSP RIL_REQUEST_SETUP_DATA_CALL: const char **
+         * [0]=radioTech, [1]=profile, [2]=apn, [3]=user, [4]=pass, [5]=auth, [6]=protocol. */
+        size_t n = datalen / sizeof(char *);
+        char *const *sargs = (char *const *)data;
+        if (n > 1 && sargs[1] != NULL) {
+            setup.profile = atoi(sargs[1]);
+        }
+        if (n > 2 && sargs[2] != NULL) {
+            snprintf(setup.apn, sizeof(setup.apn), "%s", sargs[2]);
+        }
+        if (n > 3 && sargs[3] != NULL) {
+            snprintf(setup.username, sizeof(setup.username), "%s", sargs[3]);
+        }
+        if (n > 4 && sargs[4] != NULL) {
+            snprintf(setup.password, sizeof(setup.password), "%s", sargs[4]);
+        }
+        if (n > 6 && sargs[6] != NULL && sargs[6][0] != '\0') {
+            snprintf(setup.protocol, sizeof(setup.protocol), "%s", sargs[6]);
+        } else {
+            snprintf(setup.protocol, sizeof(setup.protocol), "%s", "IP");
+        }
     } else {
+        RIL_LOGE("SETUP_DATA_CALL unsupported argument layout (len=%zu)", datalen);
         ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
         return;
     }
-    for (int i = 0; i < num; i++) {
-        const char *v = (args[i] != NULL) ? args[i] : "";
-        switch (i) {
-            case RIL_DATA_PARAM_PROFILE:
-                setup.profile = atoi(v);
-                break;
-            case RIL_DATA_PARAM_APN:
-                snprintf(setup.apn, sizeof(setup.apn), "%s", v);
-                break;
-            case RIL_DATA_PARAM_PROTOCOL:
-                snprintf(setup.protocol, sizeof(setup.protocol), "%s", v[0] ? v : "IP");
-                break;
-            case RIL_DATA_PARAM_USERNAME:
-                snprintf(setup.username, sizeof(setup.username), "%s", v);
-                break;
-            case RIL_DATA_PARAM_PASSWORD:
-                snprintf(setup.password, sizeof(setup.password), "%s", v);
-                break;
-            default:
-                break;
-        }
-    }
+
     setup.valid = 1;
     if (setup.apn[0] == '\0') {
-        /* An empty APN is legal (default bearer), but a default one is what
-         * the carrier expects; the vendor RIL substitutes "internet". */
         snprintf(setup.apn, sizeof(setup.apn), "%s", "internet");
+    }
+    if (setup.protocol[0] == '\0') {
+        snprintf(setup.protocol, sizeof(setup.protocol), "%s", "IP");
+    }
+    if (!is_safe_at_token(setup.apn, sizeof(setup.apn) - 1) ||
+        (strcmp(setup.protocol, "IP") != 0 && strcmp(setup.protocol, "IPV6") != 0 &&
+         strcmp(setup.protocol, "IPV4V6") != 0 && strcmp(setup.protocol, "PPP") != 0)) {
+        ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
+        return;
     }
     rc = ril_data_setup_call(g_ril.data, &setup, t);
     if (rc != 0) {
         ril_complete(t, RIL_E_GENERIC_FAILURE, NULL, 0);
         return;
     }
-    /*
-     * One multiplexed command, in this order:
-     *   +CGDCONT define the context (PDP type + APN);
-     *   +CGACT   activate it;
-     *   +CGACT?  verify it actually came up (the baseband answers OK with
-     *            a stuck context, which is how "connected, no internet"
-     *            happens -- see on_at_final);
-     *   +CGPADDR local address(es);
-     *   +CGCONTRDP DNS/gateway, when the firmware implements it.
-     * CGADDR/CGCONTRDP failures are tolerated: the framework falls back to
-     * RS/DHCPv6 when it gets no address.
-     */
     char cmd[768];
-    int cid = setup.profile > 0 ? setup.profile : 1;
+    int cid = (setup.profile > 0 && setup.profile <= 16) ? setup.profile : 1;
     snprintf(cmd, sizeof(cmd),
              "AT+CGDCONT=%d,\"%s\",\"%s\";+CGACT=1,%d;+CGACT?;+CGPADDR=%d;+CGCONTRDP=%d", cid,
-             setup.protocol[0] ? setup.protocol : "IP", setup.apn, cid, cid, cid);
+             setup.protocol, setup.apn, cid, cid, cid);
     submit_full(t, RIL_REQUEST_SETUP_DATA_CALL, cmd, NULL, cid, RIL_T_SLOW);
 }
 
@@ -1982,7 +2101,8 @@ static void req_deactivate_data_call(void *data, size_t datalen, RIL_Token t)
         return;
     }
     {
-        int reason = (datalen >= 2 * sizeof(char *)) ? atoi(((char **)data)[1]) : 0;
+        const char *rs = (datalen >= 2 * sizeof(char *)) ? ((char **)data)[1] : NULL;
+        int reason = (rs != NULL) ? atoi(rs) : 0;
         (void)reason;
     }
     ril_data_deactivate_call(g_ril.data, cid, t);
@@ -2116,22 +2236,30 @@ static void req_preferred_net(int request, void *data, size_t datalen, RIL_Token
 static void req_facility_lock(int request, void *data, size_t datalen, RIL_Token t)
 {
     char cmd[128];
-    const char *facility;
+    const char *facility = "SC";
 
+    if (data != NULL && datalen >= sizeof(char *) && ((char **)data)[0] != NULL) {
+        facility = ((char **)data)[0];
+    }
+    if (!is_safe_at_token(facility, 8) || facility[0] == '\0') {
+        ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
+        return;
+    }
     if (request == RIL_REQUEST_QUERY_FACILITY_LOCK) {
-        facility = (data != NULL && datalen >= sizeof(char *)) ? ((char **)data)[0] : "SC";
-        snprintf(cmd, sizeof(cmd), "AT+CLCK=\"%s\",2", facility ? facility : "SC");
+        snprintf(cmd, sizeof(cmd), "AT+CLCK=\"%s\",2", facility);
     } else {
-        const char *pin;
-        int enable;
-        facility = (data != NULL && datalen >= sizeof(char *)) ? ((char **)data)[0] : "SC";
-        pin = (data != NULL && datalen >= 2 * sizeof(char *)) ? ((char **)data)[1] : "";
-        enable = (data != NULL && datalen >= 4 * sizeof(char *)) ? atoi(((char **)data)[3]) : 0;
+        /* AOSP SET_FACILITY_LOCK: [0]=facility, [1]=lockState ("0"/"1"), [2]=password. */
+        const char *lock_str = (data != NULL && datalen >= 2 * sizeof(char *)) ? ((char **)data)[1] : NULL;
+        const char *pin = (data != NULL && datalen >= 3 * sizeof(char *)) ? ((char **)data)[2] : NULL;
+        int enable = (lock_str != NULL) ? atoi(lock_str) : 0;
         if (pin == NULL) {
             pin = "";
         }
-        snprintf(cmd, sizeof(cmd), "AT+CLCK=\"%s\",%d,\"%s\"", facility ? facility : "SC",
-                 enable ? 1 : 0, pin);
+        if (!is_safe_at_token(pin, 16)) {
+            ril_complete(t, RIL_E_INVALID_ARGUMENTS, NULL, 0);
+            return;
+        }
+        snprintf(cmd, sizeof(cmd), "AT+CLCK=\"%s\",%d,\"%s\"", facility, enable ? 1 : 0, pin);
     }
     submit(t, request, cmd, RIL_T_SLOW);
 }
@@ -2157,40 +2285,22 @@ static void req_dtmf_start(void *data, size_t datalen, RIL_Token t)
     }
 }
 
-/* ---- GET_SMSC_ADDRESS: +CSCA? -> {"+7916...", "145"} ---------------- */
+/* ---- GET_SMSC_ADDRESS: +CSCA? -> direct "const char *" (AOSP ril.h) - */
 static void complete_smsc(RIL_Token t, RIL_Errno rc, const struct ril_request_ctx *c)
 {
-    struct ril_strtab tab;
     char number[64] = "";
-    char type[16] = "145";
-    const char *v[2];
     const char *line = ctx_line(c, "+CSCA");
 
     if (rc == RIL_E_SUCCESS && line != NULL) {
-        struct csv csv;
-        struct csv tmp;
-        const char *p = payload_after(line, "+CSCA", 5);
-        csv.p = p;
-        if (csv_next(&csv, number, sizeof(number))) {
-            /* The type may arrive on the same line or a continuation. */
-            tmp.p = csv.p;
-            char tbuf[16];
-            if (csv_next(&tmp, tbuf, sizeof(tbuf)) && tbuf[0]) {
-                snprintf(type, sizeof(type), "%s", tbuf);
-            }
-        }
+        struct csv csv = { 0 };
+        csv.p = payload_after(line, "+CSCA", 5);
+        (void)csv_next(&csv, number, sizeof(number));
     }
     if (rc != RIL_E_SUCCESS || number[0] == '\0') {
         ril_complete(t, rc == RIL_E_SUCCESS ? RIL_E_GENERIC_FAILURE : rc, NULL, 0);
         return;
     }
-    v[0] = number;
-    v[1] = type;
-    if (strtab_build(&tab, v, 2) == 0) {
-        complete_strtab(t, RIL_E_SUCCESS, &tab);
-    } else {
-        ril_complete(t, RIL_E_NO_MEMORY, NULL, 0);
-    }
+    ril_complete(t, RIL_E_SUCCESS, number, strlen(number) + 1);
 }
 
 /* ---- GET_CLIR: +CLIR: <n>,<m> -> {n, m} ---------------------------- */
@@ -2200,7 +2310,7 @@ static void complete_clir(RIL_Token t, RIL_Errno rc, const struct ril_request_ct
     const char *line = ctx_line(c, "+CLIR");
 
     if (rc == RIL_E_SUCCESS && line != NULL) {
-        struct csv csv;
+        struct csv csv = { 0 };
         csv.p = payload_after(line, "+CLIR", 5);
         if (!csv_int(&csv, &out[0]) || !csv_int(&csv, &out[1])) {
             rc = RIL_E_GENERIC_FAILURE;
@@ -2220,7 +2330,7 @@ static void complete_cops_mode(RIL_Token t, RIL_Errno rc, const struct ril_reque
     const char *line = ctx_line(c, "+COPS");
 
     if (line != NULL) {
-        struct csv csv;
+        struct csv csv = { 0 };
         csv.p = payload_after(line, "+COPS", 5);
         (void)csv_int(&csv, &mode);
     } else {
@@ -2260,7 +2370,7 @@ static void complete_available_networks(RIL_Token t, RIL_Errno rc,
     }
     for (int i = 0; c != NULL && i < c->nlines && n < k_max; i++) {
         const char *line = c->lines[i];
-        struct csv csv;
+        struct csv csv = { 0 };
         char stat[8], lname[64], sname[16], num[8];
         int dup = 0;
 
@@ -2287,6 +2397,8 @@ static void complete_available_networks(RIL_Token t, RIL_Errno rc,
         /* RIL_OperatorInfo.status is available/current/forbidden. */
         if (entries[n].status == 2) {
             entries[n].status = RIL_OPSTATUS_CURRENT;
+        } else if (entries[n].status == 3) {
+            entries[n].status = RIL_OPSTATUS_FORBIDDEN;
         } else {
             entries[n].status = RIL_OPSTATUS_AVAILABLE;
         }
@@ -2342,60 +2454,33 @@ static void req_manual_select(void *data, size_t datalen, RIL_Token t)
     submit(t, RIL_REQUEST_SET_NETWORK_SELECTION_MANUAL, cmd, RIL_T_SLOW);
 }
 
-/* ---- query call waiting / call forwarding -> RIL_CallForwardInfo -- */
-static void complete_call_forward(RIL_Token t, RIL_Errno rc, const struct ril_request_ctx *c)
+/* ---- QUERY_CALL_WAITING: AOSP expects int[2] = { enabled, serviceClass } */
+static void complete_call_waiting(RIL_Token t, RIL_Errno rc, const struct ril_request_ctx *c)
 {
-    int i;
-    int count = 0;
-    RIL_CallForwardInfo *out;
+    int out[2] = { 0, 0 };
 
     if (rc != RIL_E_SUCCESS) {
         ril_complete(t, rc, NULL, 0);
         return;
     }
-    for (i = 0; c != NULL && i < c->nlines; i++) {
-        if (strncmp(c->lines[i], "+CCFC", 5) == 0 ||
-            strncmp(c->lines[i], "+CCWA", 5) == 0) {
-            count++;
+    for (int i = 0; c != NULL && i < c->nlines; i++) {
+        const char *line = c->lines[i];
+        if (strncmp(line, "+CCWA", 5) != 0) {
+            continue;
         }
-    }
-    if (count == 0) {
-        /* "none" is reported as a single disabled entry. */
-        count = 1;
-    }
-    out = calloc((size_t)count, sizeof(*out));
-    if (out == NULL) {
-        ril_complete(t, RIL_E_NO_MEMORY, NULL, 0);
-        return;
-    }
-    {
-        int idx = 0;
-        for (i = 0; c != NULL && i < c->nlines && idx < count; i++) {
-            const char *line = c->lines[i];
-            struct csv csv;
-            char status[8], classes[16], number[64], type[8];
-            if (strncmp(line, "+CCFC", 5) != 0 && strncmp(line, "+CCWA", 5) != 0) {
-                continue;
+        struct csv csv = { 0 };
+        int status = 0, cls = 0;
+        csv.p = payload_after(line, "+CCWA", 5);
+        if (csv_int(&csv, &status)) {
+            if (status == 1) {
+                out[0] = 1;
+                if (csv_int(&csv, &cls)) {
+                    out[1] |= cls;
+                }
             }
-            csv.p = payload_after(line, strncmp(line, "+CCWA", 5) == 0 ? "+CCWA" : "+CCFC", 5);
-            status[0] = classes[0] = number[0] = type[0] = '\0';
-            (void)csv_next(&csv, status, sizeof(status));
-            (void)csv_next(&csv, classes, sizeof(classes));
-            (void)csv_next(&csv, number, sizeof(number));
-            (void)csv_next(&csv, type, sizeof(type));
-            out[idx].status = atoi(status);
-            out[idx].serviceClass = (classes[0] != '\0') ? atoi(classes) : 0;
-            out[idx].number = (number[0] != '\0') ? strdup(number) : NULL;
-            out[idx].toa = (type[0] != '\0') ? atoi(type) : 0;
-            idx++;
         }
-        count = idx > 0 ? idx : count;
     }
-    ril_complete(t, RIL_E_SUCCESS, out, (size_t)count * sizeof(*out));
-    for (i = 0; i < count; i++) {
-        free(out[i].number);
-    }
-    free(out);
+    ril_complete(t, RIL_E_SUCCESS, out, sizeof(out));
 }
 
 /* ---- request table dispatch helpers -------------------------------- */
@@ -2587,7 +2672,7 @@ static void on_request(int request, void *data, size_t datalen, RIL_Token t)
             if (!require_modem(t)) {
                 break;
             }
-            submit(t, request, "AT+VTS=", RIL_T_FAST);
+            submit(t, request, "AT+VTS=;", RIL_T_FAST);
             break;
 
         case RIL_REQUEST_SET_MUTE:
@@ -2732,8 +2817,7 @@ static void on_request(int request, void *data, size_t datalen, RIL_Token t)
             ril_complete(t, RIL_E_SUCCESS, NULL, 0);
             break;
 
-        case RIL_REQUEST_GET_VOICE_RADIO_TECH:
-        case RIL_REQUEST_GET_ACTIVITY_INFO: {
+        case RIL_REQUEST_GET_VOICE_RADIO_TECH: {
             int tech = remeizu_at_radio_tech(rm_modem_engine(g_ril.modem));
             if (tech <= 0) {
                 tech = RADIO_TECH_UNKNOWN;
@@ -2825,7 +2909,6 @@ static int supports(int requestCode)
         case RIL_REQUEST_SCREEN_STATE:
         case RIL_REQUEST_SET_UNSOLICITED_RESPONSE_FILTER:
         case RIL_REQUEST_GET_VOICE_RADIO_TECH:
-        case RIL_REQUEST_GET_ACTIVITY_INFO:
             return 1;
         default: {
             const struct simple_cmd *sc = simple_lookup(requestCode);
@@ -2836,7 +2919,7 @@ static int supports(int requestCode)
 
 static RIL_RadioState on_state_request(void)
 {
-    return g_radio_state;
+    return __atomic_load_n(&g_radio_state, __ATOMIC_SEQ_CST);
 }
 
 static void on_cancel(RIL_Token t)
@@ -3048,7 +3131,7 @@ __attribute__((visibility("default"))) const RIL_RadioFunctions *RIL_Init(
     g_ril.wake_pipe[1] = -1;
     /* Order matters: rm_modem_open() can deliver an engine callback before it
      * returns, and callbacks take this lock. */
-    pthread_mutex_init(&g_ril.lock, NULL);
+    init_recursive_mutex(&g_ril.lock);
     g_ril.lock_ready = 1;
     g_ril.env = env;
     g_ril.at_fd = -1;
@@ -3149,7 +3232,7 @@ __attribute__((visibility("default"))) int rilRequestApiVersion(void)
     return 1;
 }
 
-__attribute__((weak, alias("RIL_RequestApiVersion"))) int RIL_getRilApiVersion(void);
+__attribute__((visibility("default"), weak, alias("RIL_RequestApiVersion"))) int RIL_getRilApiVersion(void);
 
 #ifdef REMEIZU_RIL_TESTING
 /*
@@ -3179,7 +3262,7 @@ void ril_test_bind(const struct RIL_Env *env, int wfd)
     memset(&g_ril, 0, sizeof(g_ril));
     g_ril.wake_pipe[0] = -1;
     g_ril.wake_pipe[1] = -1;
-    pthread_mutex_init(&g_ril.lock, NULL);
+    init_recursive_mutex(&g_ril.lock);
     g_ril.lock_ready = 1;
     g_ril.env = env;
     g_ril.at_fd = -1;

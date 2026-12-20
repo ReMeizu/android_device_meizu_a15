@@ -206,6 +206,9 @@ static inline int fs_parse_args(const uint8_t *buf, size_t total_len, uint32_t a
     if (arg_num > FS_MAX_ARG_NUM) {
         return -1;
     }
+    if (arg_num > 0 && (buf == NULL || out_ptr == NULL || out_len == NULL)) {
+        return -1;
+    }
     for (uint32_t i = 0; i < arg_num; i++) {
         uint32_t len;
 
@@ -242,15 +245,18 @@ static inline int fs_parse_args(const uint8_t *buf, size_t total_len, uint32_t a
 static inline size_t fs_append_arg(uint8_t *dst, size_t off, size_t max_len,
                                    const void *src, uint32_t len)
 {
+    if (dst == NULL || len > FS_MAX_ARG_LEN || (len > 0 && src == NULL)) {
+        return off;
+    }
     uint32_t padded = fs_align4(len);
 
-    if (max_len < off || padded > max_len - off ||
+    if (padded < len || max_len < off || padded > max_len - off ||
         sizeof(uint32_t) > max_len - off - padded) {
         return off;
     }
     memcpy(dst + off, &len, sizeof(len));
     off += sizeof(len);
-    if (len > 0 && src != NULL) {
+    if (len > 0) {
         memcpy(dst + off, src, len);
     }
     /* Zero the alignment padding so nothing leaks from the stack. */

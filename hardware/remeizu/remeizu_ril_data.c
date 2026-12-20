@@ -139,6 +139,9 @@ static int netlink_query_addrs(const char *ifname, int want_family,
                 close(fd);
                 return -1;
             }
+            if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(*ifa))) {
+                continue;
+            }
             ifa = (struct ifaddrmsg *)NLMSG_DATA(nh);
             if ((int)ifa->ifa_index != idx) {
                 continue;
@@ -148,12 +151,13 @@ static int netlink_query_addrs(const char *ifname, int want_family,
                 (ifa->ifa_flags & IFA_F_TENTATIVE)) {
                 continue;
             }
-            len = (int)IFA_PAYLOAD(nh) - (int)sizeof(*ifa);
+            len = (int)IFA_PAYLOAD(nh);
             for (rta = IFA_RTA(ifa); RTA_OK(rta, len); rta = RTA_NEXT(rta, len)) {
                 if (rta->rta_type != IFA_LOCAL && rta->rta_type != IFA_ADDRESS) {
                     continue;
                 }
-                if (ifa->ifa_family == AF_INET && out4 != NULL && out4_size > 0) {
+                if (ifa->ifa_family == AF_INET && out4 != NULL && out4_size > 0 &&
+                    RTA_PAYLOAD(rta) >= sizeof(struct in_addr)) {
                     char tmp[INET_ADDRSTRLEN] = "";
                     if (inet_ntop(AF_INET, RTA_DATA(rta), tmp, sizeof(tmp)) != NULL) {
                         /* Prefer the local address over the peer address. */
@@ -162,7 +166,8 @@ static int netlink_query_addrs(const char *ifname, int want_family,
                             found = 1;
                         }
                     }
-                } else if (ifa->ifa_family == AF_INET6 && out6 != NULL && out6_size > 0) {
+                } else if (ifa->ifa_family == AF_INET6 && out6 != NULL && out6_size > 0 &&
+                           RTA_PAYLOAD(rta) >= sizeof(struct in6_addr)) {
                     char tmp[INET6_ADDRSTRLEN] = "";
                     if (inet_ntop(AF_INET6, RTA_DATA(rta), tmp, sizeof(tmp)) != NULL) {
                         snprintf(out6, out6_size, "%s", tmp);
@@ -392,8 +397,8 @@ static void data_discover_ifname(struct ril_data *d, struct ril_data_call *call)
 {
     char name[IF_NAMESIZE];
 
-    for (int i = 0; i < 8; i++) {
-        snprintf(name, sizeof(name), "%s%d", d->iface_prefix, i);
+    for (unsigned int i = 0; i < 8; i++) {
+        snprintf(name, sizeof(name), "%.11s%u", d->iface_prefix, i);
         if (ril_data_ifindex(name) < 0) {
             continue;
         }
@@ -493,12 +498,13 @@ int ril_data_setup_call(struct ril_data *d, const struct ril_data_setup *setup, 
 {
     struct at_engine *e;
     struct ril_data_call *call;
-    int cid = setup->valid ? setup->profile : 1;
+    int cid;
 
     (void)t;
-    if (d == NULL || d->modem == NULL) {
+    if (d == NULL || d->modem == NULL || setup == NULL) {
         return -1;
     }
+    cid = setup->valid ? setup->profile : 1;
     e = rm_modem_engine(d->modem);
     if (e == NULL) {
         return -1;
@@ -590,42 +596,49 @@ int ril_data_deactivate_call(struct ril_data *d, int cid, RIL_Token t)
     return 0;
 }
 
-const struct ril_data_call *ril_data_snapshot(struct ril_data *d, int *n)
+static int data_collect(struct ril_data *d, struct ril_data_call *out, int cap)
 {
-    static struct ril_data_call out[8];
     int count = 0;
 
-    if (d == NULL || n == NULL) {
-        return NULL;
+    if (d == NULL || out == NULL || cap <= 0) {
+        return 0;
     }
     for (size_t i = 0; i < sizeof(d->slots) / sizeof(d->slots[0]); i++) {
-        if (d->slots[i].used && count < 8) {
+        if (d->slots[i].used && count < cap) {
             data_fill_from_at(d, &d->slots[i].call);
             out[count++] = d->slots[i].call;
         }
     }
-    *n = count;
+    return count;
+}
+
+const struct ril_data_call *ril_data_snapshot(struct ril_data *d, int *n)
+{
+    static struct ril_data_call out[8];
+
+    if (d == NULL || n == NULL) {
+        return NULL;
+    }
+    *n = data_collect(d, out, 8);
     return out;
 }
 
 size_t ril_data_build_response(struct ril_data *d, uint8_t *buf, size_t buf_size)
 {
-    const struct ril_data_call *list;
+    struct ril_data_call list[8];
     RIL_Data_Call_Response_v11 *arr;
     char *str;
-    size_t structs;
-    int n = 0;
+    int n;
     size_t need;
 
-    if (buf == NULL) {
+    if (buf == NULL || d == NULL) {
         return 0;
     }
-    list = ril_data_snapshot(d, &n);
-    if (list == NULL) {
-        n = 0;
+    n = data_collect(d, list, 8);
+    if (n <= 0) {
+        return 0;
     }
-    structs = (size_t)n + 1; /* n live entries + 1 zeroed sentinel */
-    need = structs * sizeof(RIL_Data_Call_Response_v11);
+    need = (size_t)n * sizeof(RIL_Data_Call_Response_v11);
     if (need > buf_size) {
         return 0;
     }
@@ -640,7 +653,7 @@ size_t ril_data_build_response(struct ril_data *d, uint8_t *buf, size_t buf_size
         do {                                                                         \
             room = buf_size - (size_t)(str - (char *)buf);                           \
             len = strlen(src);                                                       \
-            if (room > len + 1) {                                                    \
+            if (room >= len + 1) {                                                   \
                 memcpy(str, (src), len + 1);                                         \
                 (dst) = str;                                                         \
                 str += len + 1;                                                      \
@@ -648,10 +661,11 @@ size_t ril_data_build_response(struct ril_data *d, uint8_t *buf, size_t buf_size
                 (dst) = NULL;                                                        \
             }                                                                        \
         } while (0)
-        arr[i].status = RIL_ERROR_NONE;
+        arr[i].status = list[i].fail_cause;
         arr[i].suggestedRetryTime = -1;
         arr[i].cid = list[i].cid;
-        arr[i].active = data_is_up(&list[i]) ? 1 : 0;
+        /* AOSP RIL_Data_Call_Response_v11.active: 0=inactive, 1=link down, 2=link up */
+        arr[i].active = data_is_up(&list[i]) ? 2 : 0;
         arr[i].mtu = 0;
         DATA_PUT(arr[i].type, list[i].protocol[0] ? list[i].protocol : "IP");
         DATA_PUT(arr[i].ifname, list[i].ifname);
@@ -661,7 +675,8 @@ size_t ril_data_build_response(struct ril_data *d, uint8_t *buf, size_t buf_size
         DATA_PUT(arr[i].pcscf, list[i].pcscf);
 #undef DATA_PUT
     }
-    /* A response without a live call is an empty array plus one sentinel whose
-     * every field is zero; the framework stops iterating when type == NULL. */
-    return (size_t)(str - (char *)buf);
+    /* Return exact struct-array byte length so libril's dataCallListLenOk()
+     * (responseLen % sizeof(RIL_Data_Call_Response_v11) == 0) accepts it,
+     * while the strings remain alive in buf[need..buf_size) for the callback. */
+    return need;
 }

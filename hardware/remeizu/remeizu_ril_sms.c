@@ -109,6 +109,69 @@ static int status_report_has_pdu(int tp_pi)
     return (tp_pi & 0x07) != 0;
 }
 
+/* 3GPP TS 23.038 §4: true when TP-UDL counts 7-bit septets rather than octets. */
+static int sms_dcs_is_7bit(int dcs)
+{
+    int group = (dcs >> 4) & 0x0F;
+
+    if ((dcs & 0xC0) == 0x00 || (dcs & 0xC0) == 0x40) {
+        /* General / auto-delete coding: compressed (bit 5) always counts octets. */
+        if ((dcs & 0x20) != 0) {
+            return 0;
+        }
+        int alpha = (dcs >> 2) & 0x03;
+        return (alpha == 0 || alpha == 3);
+    }
+    if (group == 0x0C || group == 0x0D) {
+        return 1; /* MWI discard / store GSM 7-bit */
+    }
+    if (group == 0x0E) {
+        return 0; /* MWI store UCS-2 (octets) */
+    }
+    if (group == 0x0F) {
+        return (dcs & 0x04) == 0; /* Data coding/message class: bit 2 = 0 -> 7-bit */
+    }
+    return 0;
+}
+
+/* Validate TP-UDL and optional TP-UDH (3GPP TS 23.040 §9.2.3.16/24).
+ * Per TS 23.040, TP-UDL already includes UDHL + UDH bytes (and fill bits in
+ * 7-bit mode), so UDHI must NOT add an extra octet to ud_octets. */
+static int sms_check_ud(const char *hex, size_t octets, size_t dcs_off, size_t udl_off, int udhi)
+{
+    int dcs_val = hex_byte(hex, dcs_off);
+    int udl_val = hex_byte(hex, udl_off);
+    size_t ud_octets;
+
+    if (dcs_val < 0 || udl_val < 0) {
+        return -1;
+    }
+    if (sms_dcs_is_7bit(dcs_val)) {
+        if (udl_val > 160) {
+            return -1;
+        }
+        ud_octets = ((size_t)udl_val * 7 + 7) / 8;
+    } else {
+        if (udl_val > 140) {
+            return -1;
+        }
+        ud_octets = (size_t)udl_val;
+    }
+    if (udl_off + 1 + ud_octets > octets) {
+        return -1;
+    }
+    if (udhi) {
+        if (ud_octets < 1) {
+            return -1;
+        }
+        int udhl = hex_byte(hex, udl_off + 1);
+        if (udhl < 0 || 1 + (size_t)udhl > ud_octets) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /*
  * Validate one of the three bare TPDU types (no SCA prefix) and compute where
  * its user data lives. Returns 0 on success, -1 on any structural error.
@@ -130,7 +193,7 @@ static int sms_check_tpdu(const char *hex, size_t octets, int *mti_out, size_t *
     }
 
     if (mti == TP_MTI_DELIVER) {
-        size_t addr_octets, pid, dcs, scts, udl, ud_octets;
+        size_t addr_octets, pid, dcs, scts, udl;
         int udhi = (fo & TP_DELIVER_UDHI) != 0;
         int oa_len;
 
@@ -150,18 +213,7 @@ static int sms_check_tpdu(const char *hex, size_t octets, int *mti_out, size_t *
         if (udl + 1 > octets) {
             return -1;
         }
-        int dcs_val = hex_byte(hex, dcs);
-        int udl_val = hex_byte(hex, udl);
-        if (dcs_val < 0 || udl_val < 0) {
-            return -1;
-        }
-        /* GSM 7-bit: UDL is septets, so the octets are ceil(udl*7/8). */
-        ud_octets = ((dcs_val & 0x0C) == 0x00) ? ((size_t)udl_val * 7 + 7) / 8
-                                               : (size_t)udl_val;
-        if (udhi) {
-            ud_octets += 1; /* one UDH octet is part of UD */
-        }
-        if (udl + 1 + ud_octets > octets) {
+        if (sms_check_ud(hex, octets, dcs, udl, udhi) != 0) {
             return -1;
         }
         if (udl_offset != NULL) {
@@ -170,8 +222,8 @@ static int sms_check_tpdu(const char *hex, size_t octets, int *mti_out, size_t *
         return 0;
     }
 
-    if (mti == TP_MTI_STATUS_REPORT || (mti == TP_MTI_SUBMIT && (fo & TP_SR_SRQ))) {
-        /* SMS-STATUS-REPORT (TS 23.040 §9.2.2.3): FO MR RA SCTS DT ST [PI ...] */
+    if (mti == TP_MTI_STATUS_REPORT) {
+        /* SMS-STATUS-REPORT (TS 23.040 §9.2.2.3): MTI=2, FO MR RA SCTS DT ST [PI ...] */
         size_t end;
         if (octets < 3) {
             return -1;
@@ -200,9 +252,10 @@ static int sms_check_tpdu(const char *hex, size_t octets, int *mti_out, size_t *
     }
 
     if (mti == TP_MTI_SUBMIT) {
-        /* SMS-SUBMIT: FO MR DA-LEN DA PID DCS VP UDL UD */
-        size_t da, pid, dcs, vp, udl, ud_octets;
-        int da_len, dcs_val, udl_val;
+        /* SMS-SUBMIT (TS 23.040 §9.2.2.2): MTI=1 (with or without TP-SRR=0x20).
+         * Layout: FO MR DA-LEN DA PID DCS [VP] UDL UD */
+        size_t da, pid, dcs, vp, udl;
+        int da_len;
         int vpf, udhi;
 
         if (octets < 3) {
@@ -228,18 +281,8 @@ static int sms_check_tpdu(const char *hex, size_t octets, int *mti_out, size_t *
         if (udl + 1 > octets) {
             return -1;
         }
-        dcs_val = hex_byte(hex, dcs);
-        udl_val = hex_byte(hex, udl);
-        if (dcs_val < 0 || udl_val < 0) {
-            return -1;
-        }
         udhi = (fo & TP_SUBMIT_UDHI) != 0;
-        ud_octets = ((dcs_val & 0x0C) == 0x00) ? ((size_t)udl_val * 7 + 7) / 8
-                                               : (size_t)udl_val;
-        if (udhi) {
-            ud_octets += 1;
-        }
-        if (udl + 1 + ud_octets > octets) {
+        if (sms_check_ud(hex, octets, dcs, udl, udhi) != 0) {
             return -1;
         }
         if (udl_offset != NULL) {
@@ -257,9 +300,13 @@ static int sms_check_tpdu(const char *hex, size_t octets, int *mti_out, size_t *
  * (<sca_len><sca_octets><TPDU>, where <sca_len> is 0..12 and non-empty SCA
  * starts with a TON/NPI octet with bit 7 set per TS 24.011).
  */
-static int sms_check(const char *hex, size_t octets, int *mti_out, size_t *udl_offset)
+static int sms_check_with_skip(const char *hex, size_t octets, int *mti_out,
+                               size_t *udl_offset, size_t *skip_out)
 {
     if (sms_check_tpdu(hex, octets, mti_out, udl_offset) == 0) {
+        if (skip_out != NULL) {
+            *skip_out = 0;
+        }
         return 0;
     }
     if (octets >= 2) {
@@ -269,12 +316,20 @@ static int sms_check(const char *hex, size_t octets, int *mti_out, size_t *udl_o
             if (sca_ok) {
                 size_t skip = (size_t)(1 + sca_len);
                 if (sms_check_tpdu(hex + skip * 2, octets - skip, mti_out, udl_offset) == 0) {
+                    if (skip_out != NULL) {
+                        *skip_out = skip;
+                    }
                     return 0;
                 }
             }
         }
     }
     return -1;
+}
+
+static int sms_check(const char *hex, size_t octets, int *mti_out, size_t *udl_offset)
+{
+    return sms_check_with_skip(hex, octets, mti_out, udl_offset, NULL);
 }
 
 int ril_sms_parse_tpdu(const char *hex, struct ril_sms_result *out)
@@ -293,13 +348,11 @@ int ril_sms_parse_tpdu(const char *hex, struct ril_sms_result *out)
         return -1;
     }
     out->mti = mti;
-    if (mti == TP_MTI_DELIVER) {
-        copy_hex(hex, out->pdu_hex, sizeof(out->pdu_hex));
-    } else {
+    if (mti == TP_MTI_STATUS_REPORT) {
         copy_hex(hex, out->status_report_hex, sizeof(out->status_report_hex));
         out->has_status_report = 1;
-        /* A status report that embeds the original SUBMIT also yields it, so
-         * the framework can match it against the sent message. */
+    } else {
+        copy_hex(hex, out->pdu_hex, sizeof(out->pdu_hex));
     }
     return 0;
 }
@@ -324,33 +377,33 @@ int ril_sms_parse_status_report(const char *hex, struct ril_sms_result *out)
 
 int ril_sms_is_submit(const char *hex)
 {
-    int fo;
+    int mti = -1;
 
     if (!ril_sms_is_hex(hex)) {
         return 0;
     }
-    fo = hex_byte(hex, 0);
-    if (fo < 0) {
+    if (sms_check(hex, strlen(hex) / 2, &mti, NULL) != 0) {
         return 0;
     }
-    /* MTI 1 without TP-SRQ is SMS-SUBMIT; with TP-SRQ it is a status report. */
-    return (fo & 0x03) == TP_MTI_SUBMIT && (fo & TP_SR_SRQ) == 0;
+    /* Per TS 23.040 §9.2.3.1, MTI 1 is SMS-SUBMIT (bit 5 is TP-SRR, valid). */
+    return mti == TP_MTI_SUBMIT;
 }
 
 int ril_sms_tp_length(const char *hex)
 {
     int mti = -1;
     size_t octets;
+    size_t skip = 0;
 
     if (!ril_sms_is_hex(hex)) {
         return -1;
     }
     octets = strlen(hex) / 2;
-    if (sms_check(hex, octets, &mti, NULL) != 0) {
+    if (sms_check_with_skip(hex, octets, &mti, NULL, &skip) != 0) {
         return -1;
     }
-    /* AT+CMGS=<length> counts every octet of the TPDU, TP-UDL included. */
-    return (int)octets;
+    /* AT+CMGS=<length> counts TPDU octets, excluding any SMSC prefix. */
+    return (int)(octets - skip);
 }
 
 int ril_sms_deliver_sender(const char *hex, size_t octets, char *out, size_t out_size)
@@ -359,13 +412,13 @@ int ril_sms_deliver_sender(const char *hex, size_t octets, char *out, size_t out
     const char *tpdu = hex;
     size_t tpdu_octets = octets;
     const char *digits;
-    size_t n, digit_octets, o = 0;
+    size_t digit_octets, o = 0;
 
     if (out == NULL || out_size == 0) {
         return -1;
     }
     out[0] = '\0';
-    if (hex == NULL || octets < 3) {
+    if (hex == NULL || octets < 3 || strlen(hex) < octets * 2) {
         return -1;
     }
     /* Skip optional SMSC address prefix (TS 27.005 +CMT format). */
@@ -394,22 +447,54 @@ int ril_sms_deliver_sender(const char *hex, size_t octets, char *out, size_t out
     if (3 + digit_octets > tpdu_octets) {
         return -1;
     }
+    /* Alphanumeric originating address (TON == 0x50): GSM 7-bit packed septets. */
+    if ((ton & 0x70) == 0x50) {
+        size_t nchars = ((size_t)oa_len * 4) / 7;
+        for (size_t i = 0; i < nchars; i++) {
+            size_t bit_off = i * 7;
+            size_t byte_idx = bit_off / 8;
+            unsigned int bit_shift = (unsigned int)(bit_off % 8);
+            int b0 = hex_byte(tpdu, 3 + byte_idx);
+            if (b0 < 0) {
+                return -1;
+            }
+            unsigned int ch = ((unsigned int)b0 >> bit_shift) & 0x7FU;
+            if (bit_shift > 1 && (byte_idx + 1) < digit_octets) {
+                int b1 = hex_byte(tpdu, 3 + byte_idx + 1);
+                if (b1 < 0) {
+                    return -1;
+                }
+                ch |= (((unsigned int)b1 << (8U - bit_shift)) & 0x7FU);
+            }
+            if (o + 1 >= out_size) {
+                return -1;
+            }
+            out[o++] = (char)((ch >= 0x20 && ch < 0x7F) ? ch : '?');
+        }
+        out[o] = '\0';
+        return 0;
+    }
+
     digits = tpdu + 6; /* skip FO (0), OA-LEN (1), TON (2) */
-    n = (size_t)oa_len;
-    if ((ton & 0x70) == 0x10 && o + 1 < out_size) {
+    if ((ton & 0x70) == 0x10) {
+        if (o + 1 >= out_size) {
+            return -1;
+        }
         out[o++] = '+';
     }
-    for (size_t i = 0; i < digit_octets; i++) {
+    size_t emitted = 0;
+    for (size_t i = 0; i < digit_octets && emitted < (size_t)oa_len; i++) {
         char pair[2];
         pair[0] = digits[i * 2];
         pair[1] = digits[i * 2 + 1];
-        for (int k = 1; k >= 0; k--) {
+        for (int k = 1; k >= 0 && emitted < (size_t)oa_len; k--) {
             char d = pair[k];
-            if (d == '\0' || d == 'F' || d == 'f') {
+            emitted++;
+            if (d == 'F' || d == 'f') {
                 continue;
             }
             if (!((d >= '0' && d <= '9') || d == '*' || d == '#' || d == 'a' ||
-                  d == 'b' || d == 'c')) {
+                  d == 'b' || d == 'c' || d == 'A' || d == 'B' || d == 'C')) {
                 return -1;
             }
             if (o + 1 >= out_size) {
@@ -418,7 +503,6 @@ int ril_sms_deliver_sender(const char *hex, size_t octets, char *out, size_t out
             out[o++] = d;
         }
     }
-    (void)n;
     out[o] = '\0';
     return 0;
 }

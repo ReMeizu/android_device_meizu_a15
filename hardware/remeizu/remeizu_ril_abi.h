@@ -28,10 +28,8 @@ typedef enum {
     RIL_E_RADIO_NOT_AVAILABLE = 1,
     RIL_E_GENERIC_FAILURE = 2,
     RIL_E_PASSWORD_INCORRECT = 3,
-    RIL_E_SIM_FAILURE = 18,
-    RIL_E_SIM_PIN_REQUIRED = 19,
-    RIL_E_SIM_PUK_REQUIRED = 20,
     RIL_E_SIM_PIN2 = 4,
+    RIL_E_SIM_PUK2 = 5,
     RIL_E_SIM_PUK = 5,
     RIL_E_REQUEST_NOT_SUPPORTED = 6,
     RIL_E_CANCELLED = 7,
@@ -61,11 +59,15 @@ typedef enum {
     RIL_E_SYSTEM_ERR = 39,
     RIL_E_MODEM_ERR = 40,
     RIL_E_INVALID_STATE = 41,
-    RIL_E_INVALID_ARGUMENTS = 42,
-    RIL_E_NO_RESOURCES = 43,
-    RIL_E_SIM_ERR = 44,
-    RIL_E_INVALID_MODEM_STATE = 45,
-    RIL_E_INVALID_CALL_ID = 46,
+    RIL_E_NO_RESOURCES = 42,
+    RIL_E_SIM_ERR = 43,
+    RIL_E_SIM_FAILURE = 43,
+    RIL_E_INVALID_ARGUMENTS = 44,
+    RIL_E_INVALID_SIM_STATE = 45,
+    RIL_E_SIM_PIN_REQUIRED = 45,
+    RIL_E_SIM_PUK_REQUIRED = 45,
+    RIL_E_INVALID_MODEM_STATE = 46,
+    RIL_E_INVALID_CALL_ID = 47,
     RIL_E_NO_SMS_TO_ACK = 48,
     RIL_E_NETWORK_ERR = 49,
     RIL_E_REQUEST_RATE_LIMITED = 50,
@@ -78,13 +80,18 @@ typedef enum {
     RIL_E_ENCODING_ERR = 57,
     RIL_E_INVALID_SMSC_ADDRESS = 58,
     RIL_E_NO_SUCH_ENTRY = 59,
+    RIL_E_NETWORK_NOT_READY = 60,
     RIL_E_MODEM_NOT_READY = 60,
-    RIL_E_NETWORK_NOT_READY = 61,
+    RIL_E_NOT_PROVISIONED = 61,
+    RIL_E_NO_SUBSCRIPTION = 62,
     RIL_E_NO_SUCH_SUBSCRIPTION = 62,
-    RIL_E_SIM_WRONG = 99,
-    RIL_E_INVALID_RESPONSE = 100,
+    RIL_E_NO_NETWORK_FOUND = 63,
+    RIL_E_DEVICE_IN_USE = 64,
+    RIL_E_ABORTED = 65,
+    RIL_E_INVALID_RESPONSE = 66,
+    RIL_E_SIM_WRONG = 43,
     /* Internal, not part of the ABI: this RIL synthesises a timeout when a
-     * modem command does not finish. Never sent over the binder link. */
+     * modem command does not finish. Mapped before crossing the binder link. */
     RIL_E_TIMEOUT = 200,
 } RIL_Errno;
 
@@ -149,16 +156,16 @@ typedef enum {
 #define RIL_REQUEST_SCREEN_STATE 61
 #define RIL_REQUEST_LAST_DATA_CALL_FAIL_CAUSE 56
 #define RIL_REQUEST_DATA_CALL_LIST 57
-#define RIL_REQUEST_DEVICE_IDENTITY 63
-#define RIL_REQUEST_SET_CALL_WAITING_EX 64
+#define RIL_REQUEST_STK_SEND_ENVELOPE_COMMAND 69
+#define RIL_REQUEST_SET_PREFERRED_NETWORK_TYPE 73
+#define RIL_REQUEST_GET_PREFERRED_NETWORK_TYPE 74
 #define RIL_REQUEST_GET_NEIGHBORING_CELL_IDS 75
-#define RIL_REQUEST_SET_LOCATION_UPDATES 78
-#define RIL_REQUEST_CDMA_SET_SUBSCRIPTION_SOURCE 79
-#define RIL_REQUEST_CDMA_SET_ROAMING_PREFERENCE 80
-#define RIL_REQUEST_CDMA_QUERY_ROAMING_PREFERENCE 81
-#define RIL_REQUEST_SET_TTY_MODE 82
-#define RIL_REQUEST_QUERY_TTY_MODE 83
-#define RIL_REQUEST_CDMA_SET_PRL_MODE 84
+#define RIL_REQUEST_SET_LOCATION_UPDATES 76
+#define RIL_REQUEST_CDMA_SET_SUBSCRIPTION_SOURCE 77
+#define RIL_REQUEST_CDMA_SET_ROAMING_PREFERENCE 78
+#define RIL_REQUEST_CDMA_QUERY_ROAMING_PREFERENCE 79
+#define RIL_REQUEST_SET_TTY_MODE 80
+#define RIL_REQUEST_QUERY_TTY_MODE 81
 #define RIL_REQUEST_CDMA_BURST_DTMF 85
 #define RIL_REQUEST_CDMA_SEND_SMS 87
 #define RIL_REQUEST_CDMA_SMS_ACKNOWLEDGE 88
@@ -171,7 +178,7 @@ typedef enum {
 #define RIL_REQUEST_CDMA_SUBSCRIPTION 95
 #define RIL_REQUEST_CDMA_WRITE_SMS_TO_RUIM 96
 #define RIL_REQUEST_CDMA_DELETE_SMS_ON_RUIM 97
-#define RIL_REQUEST_DEVICE_IDENTITY_EX 98
+#define RIL_REQUEST_DEVICE_IDENTITY 98
 #define RIL_REQUEST_EXIT_EMERGENCY_CALLBACK_MODE 99
 #define RIL_REQUEST_GET_SMSC_ADDRESS 100
 #define RIL_REQUEST_SET_SMSC_ADDRESS 101
@@ -180,10 +187,8 @@ typedef enum {
 #define RIL_REQUEST_CDMA_GET_SUBSCRIPTION_SOURCE 104
 #define RIL_REQUEST_ISIM_AUTHENTICATION 105
 #define RIL_REQUEST_ACKNOWLEDGE_INCOMING_GSM_SMS_WITH_PDU 106
-#define RIL_REQUEST_STK_SEND_ENVELOPE_COMMAND 107
+#define RIL_REQUEST_VOICE_RADIO_TECH 108
 #define RIL_REQUEST_GET_VOICE_RADIO_TECH 108
-#define RIL_REQUEST_GET_RADIO_CAPABILITY 110
-#define RIL_REQUEST_SETUP_DATA_CALL_EX 111
 #define RIL_REQUEST_SET_INITIAL_ATTACH_APN 111
 #define RIL_REQUEST_IMS_REGISTRATION_STATE 112
 #define RIL_REQUEST_IMS_SEND_SMS 113
@@ -203,33 +208,17 @@ typedef enum {
 #define RIL_REQUEST_SET_DC_RT_INFO_RATE 127
 #define RIL_REQUEST_SET_DATA_PROFILE 128
 #define RIL_REQUEST_SHUTDOWN 129
-#define RIL_REQUEST_GET_PREFERRED_NETWORK_TYPE 130
-#define RIL_REQUEST_SET_PREFERRED_NETWORK_TYPE 131
+#define RIL_REQUEST_GET_RADIO_CAPABILITY 130
+#define RIL_REQUEST_SET_RADIO_CAPABILITY 131
 #define RIL_REQUEST_GET_ACTIVITY_INFO 135
 #define RIL_REQUEST_SET_CARRIER_RESTRICTIONS 136
-#define RIL_REQUEST_SEND_DEVICE_STATE 137
-#define RIL_REQUEST_SEND_DEVICE_STATE_2 138
+#define RIL_REQUEST_SEND_DEVICE_STATE 138
 #define RIL_REQUEST_SET_UNSOLICITED_RESPONSE_FILTER 139
-#define RIL_REQUEST_SET_SIM_CARD_SUB_INFO 140
-#define RIL_REQUEST_SET_SYSTEM_SELECTION_CHANNELS 141
-#define RIL_REQUEST_SET_CARRIER_INFO_IMSI_ENCRYPTION 142
-#define RIL_REQUEST_START_NETWORK_SCAN 143
-#define RIL_REQUEST_STOP_NETWORK_SCAN 144
-#define RIL_REQUEST_START_KEEPALIVE 145
-#define RIL_REQUEST_STOP_KEEPALIVE 146
-#define RIL_REQUEST_ENABLE_MODEM 147
-#define RIL_REQUEST_GET_MODEM_STATUS 148
-#define RIL_REQUEST_SET_SIGNAL_STRENGTH_REPORTING_CRITERIA 149
-#define RIL_REQUEST_SET_LINK_CAPACITY_REPORTING_CRITERIA 150
-#define RIL_REQUEST_ENABLE_UICC_APPLICATIONS 151
-#define RIL_REQUEST_GET_UICC_APPLICATIONS_ENABLEMENT 152
-#define RIL_REQUEST_GET_SLOT_STATUS 153
-#define RIL_REQUEST_SET_SIM_SLOT_MAPPING 154
-#define RIL_REQUEST_ALLOW_DATA_MODE 155
-#define RIL_REQUEST_SET_MODEM_SELECTION 156
-#define RIL_REQUEST_GET_MODEM_SELECTION 157
-#define RIL_REQUEST_SET_ALLOWED_NETWORK_TYPES_BITMAP 158
-#define RIL_REQUEST_GET_ALLOWED_NETWORK_TYPES_BITMAP 159
+#define RIL_REQUEST_SET_CARRIER_INFO_IMSI_ENCRYPTION 141
+#define RIL_REQUEST_START_NETWORK_SCAN 142
+#define RIL_REQUEST_STOP_NETWORK_SCAN 143
+#define RIL_REQUEST_START_KEEPALIVE 144
+#define RIL_REQUEST_STOP_KEEPALIVE 145
 
 /* ---- Unsolicited responses ---- */
 #define RIL_UNSOL_RESPONSE_RADIO_STATE_CHANGED 1000
@@ -270,15 +259,12 @@ typedef enum {
 #define RIL_UNSOL_VOICE_RADIO_TECH_CHANGED 1035
 #define RIL_UNSOL_CELL_INFO_LIST 1036
 #define RIL_UNSOL_RESPONSE_IMS_NETWORK_STATE_CHANGED 1037
-#define RIL_UNSOL_RESPONSE_TNPT_NOTIFICATION_INFO 1038
-#define RIL_UNSOL_RESPONSE_CDMA_NEW_SMS_STATUS_REPORT 1039
-#define RIL_UNSOL_ON_USSD_WITH_PDU 1040
-#define RIL_UNSOL_RESPONSE_HARDWARE_CONFIG_CHANGED 1041
-#define RIL_UNSOL_SRVCC_STATE_NOTIFY 1046
-#define RIL_UNSOL_UICC_SUBSCRIPTION_STATUS_CHANGED 1047
-#define RIL_UNSOL_MODEM_RESTART 1050
-#define RIL_UNSOL_NETWORK_SCAN_RESULT 1053
-#define RIL_UNSOL_KEEPALIVE_STATUS 1054
+#define RIL_UNSOL_UICC_SUBSCRIPTION_STATUS_CHANGED 1038
+#define RIL_UNSOL_SRVCC_STATE_NOTIFY 1039
+#define RIL_UNSOL_HARDWARE_CONFIG_CHANGED 1040
+#define RIL_UNSOL_MODEM_RESTART 1047
+#define RIL_UNSOL_NETWORK_SCAN_RESULT 1049
+#define RIL_UNSOL_KEEPALIVE_STATUS 1050
 
 /* Responses use NULL for "no value" in RIL string arrays. */
 #define RIL_SIM_ABSENT 0
@@ -395,12 +381,11 @@ typedef struct RIL_SIM_IO_Response RIL_SIM_IO_Response;
  * and alignment so the RIL can be built and tested outside the AOSP tree.
  */
 
-#define MAX_UUS_LEN 128
-
 struct RIL_UUS_Info {
-    int uusType;  /* RIL_UUS_TYPE1_IMPLICIT ... */
-    int uusDcs;   /* RIL_UUS_DCS_*                */
-    unsigned char uusData[MAX_UUS_LEN];
+    int uusType;    /* RIL_UUS_TYPE1_IMPLICIT ... */
+    int uusDcs;     /* RIL_UUS_DCS_*              */
+    int uusLength;  /* Length of UUS Data         */
+    char *uusData;  /* UUS Data                   */
 };
 
 struct RIL_Dial {
@@ -410,53 +395,53 @@ struct RIL_Dial {
 };
 
 typedef struct {
-    int32_t signalStrength; /* GSM: 0..31 or 99                */
-    int32_t bitErrorRate;   /* GSM: 0..7  or 99                */
-    int32_t timingAdvance;  /* GSM: 0..219                     */
+    int32_t signalStrength; /* GSM: 0..31 or 99 */
+    int32_t bitErrorRate;   /* GSM: 0..7  or 99 */
 } RIL_GW_SignalStrength;
 
 typedef struct {
-    int32_t signalStrength;
-    int32_t bitErrorRate;
+    int32_t dbm;
+    int32_t ecio;
 } RIL_CDMA_SignalStrength;
 
 typedef struct {
-    int32_t signalStrength;
-    int32_t bitErrorRate;
+    int32_t dbm;
+    int32_t ecio;
+    int32_t signalNoiseRatio;
 } RIL_EVDO_SignalStrength;
 
 typedef struct {
-    int32_t ssRsrp;   /* 0x7FFFFFFF when unknown */
-    int32_t ssRsrq;
-    int32_t ssRssnr;
-    int32_t ssRsrpThreshold; /* 0x7FFFFFFE = not set */
-    int32_t ssRsrqThreshold;
-    int32_t ssRssnrThreshold;
-    int32_t ssTimingAdvance;
+    int32_t signalStrength; /* 0..31 or 99 */
+    int32_t rsrp;           /* positive dBm * -1 (44..140), 0x7FFFFFFF unknown */
+    int32_t rsrq;           /* positive dB * -1 (3..20), 0x7FFFFFFF unknown */
+    int32_t rssnr;          /* 0.1 dB (-200..+300), 0x7FFFFFFF unknown */
+    int32_t cqi;            /* 0..15, 0x7FFFFFFF unknown */
+    int32_t timingAdvance;  /* 0..0x7FFFFFFE, 0x7FFFFFFF unknown */
 } RIL_LTE_SignalStrength_v8;
+
+typedef struct {
+    int32_t rscp;           /* 25..120, 0x7FFFFFFF unknown */
+} RIL_TD_SCDMA_SignalStrength;
 
 typedef struct {
     RIL_GW_SignalStrength GW_SignalStrength;
     RIL_CDMA_SignalStrength CDMA_SignalStrength;
     RIL_EVDO_SignalStrength EVDO_SignalStrength;
     RIL_LTE_SignalStrength_v8 LTE_SignalStrength;
-    RIL_GW_SignalStrength TD_SCDMA_SignalStrength;
-    int32_t NR_SignalStrength_rsrp;
-    int32_t NR_SignalStrength_rsrq;
-    int32_t NR_SignalStrength_rssnr;
-    int32_t lteRsrp_threshold;
-} RIL_SignalStrength_v12;
+    RIL_TD_SCDMA_SignalStrength TD_SCDMA_SignalStrength;
+} RIL_SignalStrength_v10;
+typedef RIL_SignalStrength_v10 RIL_SignalStrength_v12;
 
-/* RIL_Call (v6 and later). */
+/* RIL_Call (matches AOSP hardware/ril/include/telephony/ril.h verbatim). */
 typedef struct {
     int32_t state;
     int32_t index;
     int32_t toa;
-    int32_t isMpty;
-    int32_t isMT;
-    int32_t als;
-    int32_t isVoice;
-    int32_t isVoicePrivacy;
+    char isMpty;
+    char isMT;
+    char als;
+    char isVoice;
+    char isVoicePrivacy;
     char *number;
     int32_t numberPresentation;
     char *name;
@@ -633,5 +618,31 @@ enum {
 
 /* Environment entry points implemented by the shared RIL library. */
 extern const RIL_RadioFunctions *RIL_Init(const struct RIL_Env *env, int argc, char **argv);
+
+/* Compile-time ABI checks against AOSP/LineageOS ril.h (LP64 / aarch64 & x86_64). */
+#if defined(__LP64__)
+_Static_assert(sizeof(RIL_RadioFunctions) == 48, "RIL_RadioFunctions LP64 size");
+_Static_assert(sizeof(struct RIL_UUS_Info) == 24, "RIL_UUS_Info LP64 size");
+_Static_assert(sizeof(struct RIL_Dial) == 24, "RIL_Dial LP64 size");
+_Static_assert(sizeof(RIL_GW_SignalStrength) == 8, "RIL_GW_SignalStrength size");
+_Static_assert(sizeof(RIL_CDMA_SignalStrength) == 8, "RIL_CDMA_SignalStrength size");
+_Static_assert(sizeof(RIL_EVDO_SignalStrength) == 12, "RIL_EVDO_SignalStrength size");
+_Static_assert(sizeof(RIL_LTE_SignalStrength_v8) == 24, "RIL_LTE_SignalStrength_v8 size");
+_Static_assert(sizeof(RIL_TD_SCDMA_SignalStrength) == 4, "RIL_TD_SCDMA_SignalStrength size");
+_Static_assert(sizeof(RIL_SignalStrength_v10) == 56, "RIL_SignalStrength_v10 size");
+_Static_assert(sizeof(RIL_Call) == 64, "RIL_Call LP64 size");
+_Static_assert(offsetof(RIL_Call, number) == 24, "RIL_Call.number LP64 offset");
+_Static_assert(offsetof(RIL_Call, name) == 40, "RIL_Call.name LP64 offset");
+_Static_assert(offsetof(RIL_Call, uusInfo) == 56, "RIL_Call.uusInfo LP64 offset");
+_Static_assert(sizeof(RIL_AppStatus) == 48, "RIL_AppStatus LP64 size");
+_Static_assert(sizeof(RIL_CardStatus_v6) == 408, "RIL_CardStatus_v6 LP64 size");
+_Static_assert(sizeof(RIL_Data_Call_Response_v11) == 72, "RIL_Data_Call_Response_v11 LP64 size");
+_Static_assert(sizeof(RIL_SMS_Response_t) == 24, "RIL_SMS_Response LP64 size");
+_Static_assert(sizeof(RIL_SMS_WriteArgs) == 24, "RIL_SMS_WriteArgs LP64 size");
+_Static_assert(sizeof(RIL_CallForwardInfo) == 32, "RIL_CallForwardInfo LP64 size");
+_Static_assert(sizeof(RIL_SIM_IO_v6) == 56, "RIL_SIM_IO_v6 LP64 size");
+_Static_assert(sizeof(RIL_SIM_IO_Response) == 16, "RIL_SIM_IO_Response LP64 size");
+_Static_assert(sizeof(RIL_SIM_APDU) == 32, "RIL_SIM_APDU LP64 size");
+#endif
 
 #endif /* REMEIZU_RIL_ABI_H */

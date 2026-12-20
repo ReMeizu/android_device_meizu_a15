@@ -113,6 +113,10 @@ struct wmt_patch_hdr {
     uint16_t ext_seq_num_be;    /* +0x1e: alternate big-endian seq_num */
 } __attribute__((packed));
 
+_Static_assert(sizeof(struct wmt_patch_info) == 264, "wmt_patch_info must be 264 bytes");
+_Static_assert(sizeof(struct wmt_patch_hdr) == CONNSYS_PATCH_HDR_BYTES,
+               "wmt_patch_hdr must be 32 bytes");
+
 struct connsys_parsed_patch {
     char     build_date[17];
     char     platform[5];
@@ -220,9 +224,9 @@ static inline int connsys_parse_patch_header(const uint8_t *buf, size_t len,
     memcpy(out->platform, buf + 16, 4);
     out->platform[4] = '\0';
 
-    /* Validate build_date contains at least one printable ASCII digit (e.g. '2' in "2016...") */
+    /* Validate build_date contains printable ASCII and at least one digit (e.g. "2016...") */
     bool has_digit = false;
-    for (int i = 0; i < 14; i++) {
+    for (int i = 0; i < 16; i++) {
         unsigned char c = (unsigned char)out->build_date[i];
         if (c == '\0') {
             break;
@@ -273,18 +277,39 @@ static inline int connsys_parse_patch_header(const uint8_t *buf, size_t len,
 static inline int connsys_parse_patch_file(const char *full_path,
                                            const char *filename,
                                            struct connsys_parsed_patch *out) {
+    if (!full_path || !out) {
+        return -EINVAL;
+    }
     int fd = open(full_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return -errno;
     }
     uint8_t raw[CONNSYS_PATCH_HDR_BYTES];
     memset(raw, 0, sizeof(raw));
-    ssize_t n = read(fd, raw, sizeof(raw));
+    size_t got = 0;
+    int read_err = 0;
+    while (got < sizeof(raw)) {
+        ssize_t n = read(fd, raw + got, sizeof(raw) - got);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            read_err = errno;
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += (size_t)n;
+    }
     close(fd);
-    if (n < CONNSYS_PATCH_HDR_MIN_BYTES) {
+    if (read_err != 0) {
+        return -read_err;
+    }
+    if (got < CONNSYS_PATCH_HDR_MIN_BYTES) {
         return -EINVAL;
     }
-    int rc = connsys_parse_patch_header(raw, (size_t)n, out);
+    int rc = connsys_parse_patch_header(raw, got, out);
     if (rc != 0) {
         return rc;
     }
@@ -479,7 +504,10 @@ static inline bool connsys_select_wmt_cfg(const struct connsys_soc_desc *soc,
                 continue;
             }
             char path[512];
-            snprintf(path, sizeof(path), "%s/%s", dirs[d], candidates[c]);
+            int w = snprintf(path, sizeof(path), "%s/%s", dirs[d], candidates[c]);
+            if (w <= 0 || (size_t)w >= sizeof(path)) {
+                continue;
+            }
             if (connsys_file_readable(path)) {
                 if (out_cfg_name && cfg_name_cap > 0) {
                     snprintf(out_cfg_name, cfg_name_cap, "%s", candidates[c]);
@@ -513,22 +541,44 @@ struct connsys_readiness {
 
 typedef int (*connsys_prop_set_fn)(void *ctx, const char *key, const char *val);
 
+static inline bool connsys_node_ready(const char *path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) {
+        return false;
+    }
+    if (!S_ISCHR(st.st_mode)) {
+        return false;
+    }
+    return access(path, R_OK | W_OK) == 0;
+}
+
 static inline void connsys_probe_subsystems(const char *dev_root,
                                             struct connsys_readiness *out) {
     if (!out) {
         return;
     }
+    out->wifi_ready = false;
+    out->bt_ready = false;
+    out->gps_ready = false;
+
     const char *root = (dev_root && dev_root[0] != '\0') ? dev_root : "/dev";
     char path[256];
+    int w;
 
-    snprintf(path, sizeof(path), "%s/wmtWifi", root);
-    out->wifi_ready = (access(path, F_OK) == 0);
+    w = snprintf(path, sizeof(path), "%s/wmtWifi", root);
+    if (w > 0 && (size_t)w < sizeof(path)) {
+        out->wifi_ready = connsys_node_ready(path);
+    }
 
-    snprintf(path, sizeof(path), "%s/stpbt", root);
-    out->bt_ready = (access(path, F_OK) == 0);
+    w = snprintf(path, sizeof(path), "%s/stpbt", root);
+    if (w > 0 && (size_t)w < sizeof(path)) {
+        out->bt_ready = connsys_node_ready(path);
+    }
 
-    snprintf(path, sizeof(path), "%s/stpgps", root);
-    out->gps_ready = (access(path, F_OK) == 0);
+    w = snprintf(path, sizeof(path), "%s/stpgps", root);
+    if (w > 0 && (size_t)w < sizeof(path)) {
+        out->gps_ready = connsys_node_ready(path);
+    }
 }
 
 static inline bool connsys_any_subsystem_ready(const struct connsys_readiness *r) {

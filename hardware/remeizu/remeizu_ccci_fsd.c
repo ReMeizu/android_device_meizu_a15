@@ -36,6 +36,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -91,8 +93,9 @@ struct fs_find_handle {
 };
 
 static struct fs_state g_state;
-static struct fs_find_handle g_find[FS_MAX_FIND_HANDLES];
 static volatile sig_atomic_t g_stop;
+
+#define FS_MAX_REMOVE_DEPTH 32
 
 /* ============================================================================
  * Path handling
@@ -156,9 +159,9 @@ int fs_decode_modem_path(const uint8_t *raw, uint32_t raw_len, char *out, size_t
         if (ch == 0) {
             break;
         }
-        if (ch >= 0x80) {
-            /* Non-ASCII NVRAM paths do not exist on these parts; refusing is
-             * safer than guessing an encoding. */
+        if (ch < 0x20 || ch >= 0x7f) {
+            /* Non-printable or non-ASCII NVRAM paths do not exist on these
+             * parts; refusing is safer than guessing an encoding. */
             return -1;
         }
         if (ch == '\\') {
@@ -244,19 +247,17 @@ static const char *drive_root(const struct fs_sandbox *sb, char drive)
     }
 }
 
-int fs_resolve_path(const struct fs_sandbox *sb, const uint8_t *raw, uint32_t raw_len,
-                    char *out, size_t out_max)
+static int fs_resolve_parts(const struct fs_sandbox *sb, const uint8_t *raw, uint32_t raw_len,
+                            char *root_canon, size_t root_max,
+                            char *rel_out, size_t rel_max)
 {
     char decoded[FS_MAX_PATH_LEN * 2 + 2];
     char rel[FS_MAX_PATH_LEN * 2 + 2];
-    char joined[FS_MAX_PATH_LEN * 2 + 8];
-    char canon[FS_MAX_PATH_LEN * 2 + 8];
     const char *root;
     const char *r;
     size_t o = 0;
-    size_t root_len;
 
-    if (sb == NULL) {
+    if (sb == NULL || root_canon == NULL || root_max < 2 || rel_out == NULL || rel_max == 0) {
         return -1;
     }
     if (fs_decode_modem_path(raw, raw_len, decoded, sizeof(decoded)) != 0) {
@@ -285,6 +286,13 @@ int fs_resolve_path(const struct fs_sandbox *sb, const uint8_t *raw, uint32_t ra
     } else {
         root = sb->root_z;
         r = decoded;
+    }
+
+    if (root == NULL || root[0] != '/') {
+        return -1;
+    }
+    if (fs_canonicalize(root, root_canon, root_max) != 0) {
+        return -1;
     }
 
     /* Relative modem paths are refused: the vendor daemon logs
@@ -331,14 +339,45 @@ int fs_resolve_path(const struct fs_sandbox *sb, const uint8_t *raw, uint32_t ra
     }
     rel[o] = '\0';
 
-    root_len = strlen(root);
-    if (root_len + 1 + o + 1 > sizeof(joined)) {
+    if (o + 1 > rel_max) {
+        return -1;
+    }
+    memcpy(rel_out, rel, o + 1);
+    return 0;
+}
+
+int fs_resolve_path(const struct fs_sandbox *sb, const uint8_t *raw, uint32_t raw_len,
+                    char *out, size_t out_max)
+{
+    char root_canon[FS_MAX_PATH_LEN * 2 + 8];
+    char rel[FS_MAX_PATH_LEN * 2 + 2];
+    char joined[FS_MAX_PATH_LEN * 2 + 8];
+    char canon[FS_MAX_PATH_LEN * 2 + 8];
+    size_t root_len;
+    size_t rel_len;
+
+    if (out == NULL || out_max < 2) {
+        return -1;
+    }
+    if (fs_resolve_parts(sb, raw, raw_len, root_canon, sizeof(root_canon),
+                         rel, sizeof(rel)) != 0) {
+        return -1;
+    }
+
+    root_len = strlen(root_canon);
+    rel_len = strlen(rel);
+    if (root_len + 1 + rel_len + 1 > sizeof(joined)) {
         return -1;
     }
     if (rel[0] == '\0') {
-        snprintf(joined, sizeof(joined), "%s", root);
+        memcpy(joined, root_canon, root_len + 1);
+    } else if (root_len == 1 && root_canon[0] == '/') {
+        joined[0] = '/';
+        memcpy(joined + 1, rel, rel_len + 1);
     } else {
-        snprintf(joined, sizeof(joined), "%s/%s", root, rel);
+        memcpy(joined, root_canon, root_len);
+        joined[root_len] = '/';
+        memcpy(joined + root_len + 1, rel, rel_len + 1);
     }
     if (strlen(joined) > FS_MAX_PATH_LEN * 2) {
         return -1;
@@ -347,9 +386,13 @@ int fs_resolve_path(const struct fs_sandbox *sb, const uint8_t *raw, uint32_t ra
         return -1;
     }
     /* Final containment check: the canonical path must still start with the
-     * root. This is cheap insurance against a future parser change. */
-    if (strncmp(canon, root, root_len) != 0 ||
-        (canon[root_len] != '\0' && canon[root_len] != '/')) {
+     * canonical root. This is cheap insurance against a future parser change. */
+    if (root_len == 1 && root_canon[0] == '/') {
+        if (canon[0] != '/') {
+            return -1;
+        }
+    } else if (strncmp(canon, root_canon, root_len) != 0 ||
+               (canon[root_len] != '\0' && canon[root_len] != '/')) {
         return -1;
     }
     if (strlen(canon) + 1 > out_max) {
@@ -357,6 +400,97 @@ int fs_resolve_path(const struct fs_sandbox *sb, const uint8_t *raw, uint32_t ra
     }
     snprintf(out, out_max, "%s", canon);
     return 0;
+}
+
+/* Open the parent directory of @p rel below @p root_canon without following any
+ * intermediate symlink (O_NOFOLLOW | O_DIRECTORY on every path segment).
+ * Returns 0 and sets *parent_fd_out and @p leaf_out on success, or -1 with
+ * errno set on failure. Requires non-empty @p rel. */
+static int fs_open_parent_nofollow(const char *root_canon, const char *rel,
+                                   int *parent_fd_out, char *leaf_out, size_t leaf_cap)
+{
+    int dirfd;
+    const char *p = rel;
+
+    if (root_canon == NULL || rel == NULL || rel[0] == '\0' ||
+        parent_fd_out == NULL || leaf_out == NULL || leaf_cap == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    dirfd = open(root_canon, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) {
+        return -1;
+    }
+
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        if (slash == NULL) {
+            size_t len = strlen(p);
+            if (len == 0 || len >= leaf_cap) {
+                close(dirfd);
+                errno = ENAMETOOLONG;
+                return -1;
+            }
+            memcpy(leaf_out, p, len + 1);
+            *parent_fd_out = dirfd;
+            return 0;
+        }
+        size_t seg_len = (size_t)(slash - p);
+        char seg[FS_MAX_PATH_LEN + 1];
+        if (seg_len == 0 || seg_len >= sizeof(seg)) {
+            close(dirfd);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(seg, p, seg_len);
+        seg[seg_len] = '\0';
+        int next_fd = openat(dirfd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved_errno = errno;
+        if (next_fd < 0 && saved_errno == ENOTDIR) {
+            struct stat lst;
+            if (fstatat(dirfd, seg, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode)) {
+                saved_errno = ELOOP;
+            }
+        }
+        close(dirfd);
+        if (next_fd < 0) {
+            errno = saved_errno;
+            return -1;
+        }
+        dirfd = next_fd;
+        p = slash + 1;
+    }
+}
+
+/* Open a directory at @p root_canon / @p rel without following any symlink
+ * at any intermediate or final component. */
+static int fs_open_dir_nofollow(const char *root_canon, const char *rel)
+{
+    if (root_canon == NULL || rel == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (rel[0] == '\0') {
+        return open(root_canon, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
+    int parent_fd = -1;
+    char leaf[FS_MAX_PATH_LEN + 1];
+    if (fs_open_parent_nofollow(root_canon, rel, &parent_fd, leaf, sizeof(leaf)) != 0) {
+        return -1;
+    }
+    int fd = openat(parent_fd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int saved_errno = errno;
+    if (fd < 0 && saved_errno == ENOTDIR) {
+        struct stat lst;
+        if (fstatat(parent_fd, leaf, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode)) {
+            saved_errno = ELOOP;
+        }
+    }
+    close(parent_fd);
+    if (fd < 0) {
+        errno = saved_errno;
+    }
+    return fd;
 }
 
 /* ============================================================================
@@ -375,6 +509,7 @@ int fs_errno_to_md(int err)
         case EACCES:
         case EPERM:
         case EROFS:
+        case ELOOP:
             return MD_FS_ACCESS_DENIED;
         case EBADF:
             return MD_FS_INVALID_FILE_HANDLE;
@@ -410,12 +545,9 @@ static void reply_init(struct reply *r, uint8_t *buf, size_t max, const struct f
 {
     struct fs_stream_pkt_hdr *h = (struct fs_stream_pkt_hdr *)buf;
 
-    memset(&r->buf, 0, sizeof(r->buf));
+    memset(r, 0, sizeof(*r));
     r->buf = buf;
     r->max = max;
-    r->off = 0;
-    r->arg_num = 0;
-    r->overflow = 0;
     memset(h, 0, sizeof(*h));
     h->hdr.channel = CCCI_FS_TX_CH;
     h->hdr.seq_num = req->hdr.seq_num;
@@ -425,14 +557,14 @@ static void reply_init(struct reply *r, uint8_t *buf, size_t max, const struct f
 
 static void reply_add(struct reply *r, const void *data, uint32_t len)
 {
-    size_t need = sizeof(uint32_t) + fs_align4(len);
     size_t base = FS_PACKET_PREFIX_LEN;
 
-    if (r->arg_num >= FS_MAX_ARG_NUM - 1) {
+    if (len > FS_MAX_BUF_SIZE || r->arg_num >= FS_MAX_ARG_NUM - 1) {
         r->overflow = 1;
         return;
     }
-    if (base + r->off + need > r->max) {
+    size_t need = sizeof(uint32_t) + fs_align4(len);
+    if (r->max < base || r->off > r->max - base || need > r->max - base - r->off) {
         r->overflow = 1;
         return;
     }
@@ -494,13 +626,15 @@ void fs_close_all(struct fs_state *st)
             st->fd_table[i] = -1;
         }
     }
-    for (int i = 0; i < FS_MAX_FIND_HANDLES; i++) {
-        if (g_find[i].used) {
-            if (g_find[i].dir != NULL) {
-                (void)closedir(g_find[i].dir);
+    if (st->find_table != NULL) {
+        for (int i = 0; i < FS_MAX_FIND_HANDLES; i++) {
+            if (st->find_table[i].used) {
+                if (st->find_table[i].dir != NULL) {
+                    (void)closedir(st->find_table[i].dir);
+                }
+                st->find_table[i].used = 0;
+                st->find_table[i].dir = NULL;
             }
-            g_find[i].used = 0;
-            g_find[i].dir = NULL;
         }
     }
 }
@@ -514,36 +648,52 @@ int fs_state_init(struct fs_state *st, const struct fs_sandbox *sb)
     for (int i = 0; i < FS_MAX_OPEN_FILES; i++) {
         st->fd_table[i] = -1;
     }
+    st->find_table = calloc(FS_MAX_FIND_HANDLES, sizeof(struct fs_find_handle));
+    if (st->find_table == NULL) {
+        return -1;
+    }
     st->sandbox = sb;
-    st->find_table = g_find;
-    memset(g_find, 0, sizeof(g_find));
     return 0;
 }
 
 void fs_state_fini(struct fs_state *st)
 {
-    fs_close_all(st);
-    if (st != NULL) {
-        st->sandbox = NULL;
+    if (st == NULL) {
+        return;
     }
+    fs_close_all(st);
+    free(st->find_table);
+    st->find_table = NULL;
+    st->sandbox = NULL;
 }
 
-/* Open with the modem's flag vocabulary, always O_NOFOLLOW and always
- * O_CLOEXEC. Returns a host fd or -MD_FS_*. */
+/* Open with the modem's flag vocabulary, always O_NOFOLLOW at every path
+ * component and always O_CLOEXEC. Returns a host fd or negative MD_FS_*. */
 static int open_modem_path(struct fs_state *st, const uint8_t *path, uint32_t path_len,
                            uint32_t md_flags, char *host_path, size_t host_max,
                            uint32_t *mode_out)
 {
+    char root_canon[FS_MAX_PATH_LEN * 2 + 8];
+    char rel[FS_MAX_PATH_LEN * 2 + 2];
+    char leaf[FS_MAX_PATH_LEN + 1];
+    int parent_fd = -1;
     int flags;
     int fd;
 
-    if (fs_resolve_path(st->sandbox, path, path_len, host_path, host_max) != 0) {
+    if (fs_resolve_path(st->sandbox, path, path_len, host_path, host_max) != 0 ||
+        fs_resolve_parts(st->sandbox, path, path_len, root_canon, sizeof(root_canon),
+                         rel, sizeof(rel)) != 0) {
         return MD_FS_INVALID_FILENAME;
     }
+    if (rel[0] == '\0') {
+        return MD_FS_ACCESS_DENIED;
+    }
+    if (st->sandbox->read_only &&
+        ((md_flags & MD_FS_READ_ONLY) == 0 ||
+         (md_flags & (MD_FS_CREATE | MD_FS_CREATE_ALWAYS)) != 0)) {
+        return MD_FS_ACCESS_DENIED;
+    }
     if ((md_flags & MD_FS_READ_ONLY) == 0) {
-        if (st->sandbox->read_only) {
-            return MD_FS_ACCESS_DENIED;
-        }
         flags = O_RDWR;
     } else {
         flags = O_RDONLY;
@@ -554,10 +704,16 @@ static int open_modem_path(struct fs_state *st, const uint8_t *path, uint32_t pa
     if (md_flags & MD_FS_CREATE_ALWAYS) {
         flags |= O_CREAT | O_TRUNC;
     }
-    fd = open(host_path, flags | O_CLOEXEC | O_NOFOLLOW, 0660);
-    if (fd < 0) {
-        FS_LOG("open %s failed: %s", host_path, strerror(errno));
+    if (fs_open_parent_nofollow(root_canon, rel, &parent_fd, leaf, sizeof(leaf)) != 0) {
+        FS_LOG("open parent %s failed: %s", host_path, strerror(errno));
         return fs_errno_to_md(errno);
+    }
+    fd = openat(parent_fd, leaf, flags | O_CLOEXEC | O_NOFOLLOW, 0660);
+    int saved_errno = errno;
+    close(parent_fd);
+    if (fd < 0) {
+        FS_LOG("open %s failed: %s", host_path, strerror(saved_errno));
+        return fs_errno_to_md(saved_errno);
     }
     if (mode_out != NULL) {
         *mode_out = md_flags;
@@ -626,13 +782,28 @@ static size_t op_seek(struct fs_state *st, struct reply *r, const uint8_t *paylo
         reply_add_int(r, MD_FS_INVALID_FILE_HANDLE);
         return 0;
     }
-    if (whence < 0 || whence > 2) {
-        reply_add_int(r, MD_FS_PARAM_ERROR);
-        return 0;
+    int host_whence;
+    switch (whence) {
+        case MD_FS_SEEK_SET:
+            host_whence = SEEK_SET;
+            break;
+        case MD_FS_SEEK_CUR:
+            host_whence = SEEK_CUR;
+            break;
+        case MD_FS_SEEK_END:
+            host_whence = SEEK_END;
+            break;
+        default:
+            reply_add_int(r, MD_FS_PARAM_ERROR);
+            return 0;
     }
-    pos = lseek(fd, (off_t)offset, whence);
+    pos = lseek(fd, (off_t)offset, host_whence);
     if (pos < 0) {
         reply_add_int(r, fs_errno_to_md(errno));
+        return 0;
+    }
+    if (pos > INT32_MAX) {
+        reply_add_int(r, MD_FS_IO_ERROR);
         return 0;
     }
     reply_add_int(r, (int32_t)pos);
@@ -791,45 +962,58 @@ static size_t op_getfilesize(struct fs_state *st, struct reply *r, const uint8_t
     return 0;
 }
 
-/* Depth-limited, symlink-safe recursive remove. Returns 0 or sets errno. */
-static int fs_remove_tree(const char *host)
+/* Depth-limited, symlink-safe recursive remove via openat/unlinkat.
+ * Returns 0 on success or -1 with errno set. */
+static int fs_remove_tree_fd(int parent_fd, const char *name, int depth)
 {
-    DIR *d;
-    struct dirent *ent;
-    int rc = 0;
-
-    d = opendir(host);
-    if (d == NULL) {
+    if (depth > FS_MAX_REMOVE_DEPTH) {
+        errno = ELOOP;
         return -1;
     }
+    int dfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        return -1;
+    }
+    DIR *d = fdopendir(dfd);
+    if (d == NULL) {
+        int saved = errno;
+        close(dfd);
+        errno = saved;
+        return -1;
+    }
+    struct dirent *ent;
+    int rc = 0;
+    int saved_err = 0;
+
     while ((ent = readdir(d)) != NULL) {
-        char child[1024];
         struct stat stbuf;
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
-        if (snprintf(child, sizeof(child), "%s/%s", host, ent->d_name) >= (int)sizeof(child)) {
-            rc = -1;
-            errno = ENAMETOOLONG;
-            break;
-        }
-        if (lstat(child, &stbuf) != 0) {
+        if (fstatat(dfd, ent->d_name, &stbuf, AT_SYMLINK_NOFOLLOW) != 0) {
+            saved_err = errno;
             rc = -1;
             break;
         }
         if (S_ISDIR(stbuf.st_mode)) {
-            if (fs_remove_tree(child) != 0) {
+            if (fs_remove_tree_fd(dfd, ent->d_name, depth + 1) != 0) {
+                saved_err = errno;
                 rc = -1;
                 break;
             }
-        } else if (unlink(child) != 0) {
+        } else if (unlinkat(dfd, ent->d_name, 0) != 0) {
+            saved_err = errno;
             rc = -1;
             break;
         }
     }
     closedir(d);
-    if (rc == 0 && rmdir(host) != 0) {
+    if (rc == 0 && unlinkat(parent_fd, name, AT_REMOVEDIR) != 0) {
+        saved_err = errno;
         rc = -1;
+    }
+    if (rc != 0) {
+        errno = saved_err;
     }
     return rc;
 }
@@ -839,7 +1023,10 @@ static size_t op_delete(struct fs_state *st, struct reply *r, const uint8_t *pay
 {
     const uint8_t *ptr[FS_MAX_ARG_NUM] = { 0 };
     uint32_t alen[FS_MAX_ARG_NUM] = { 0 };
-    char host[512];
+    char root_canon[FS_MAX_PATH_LEN * 2 + 8];
+    char rel[FS_MAX_PATH_LEN * 2 + 2];
+    char leaf[FS_MAX_PATH_LEN + 1];
+    int parent_fd = -1;
     struct stat stbuf;
 
     if (arg_num < 1 || fs_parse_args(payload, len, arg_num, ptr, alen) != 0) {
@@ -850,35 +1037,42 @@ static size_t op_delete(struct fs_state *st, struct reply *r, const uint8_t *pay
         reply_add_int(r, MD_FS_ACCESS_DENIED);
         return 0;
     }
-    if (fs_resolve_path(st->sandbox, ptr[0], alen[0], host, sizeof(host)) != 0) {
+    if (fs_resolve_parts(st->sandbox, ptr[0], alen[0], root_canon, sizeof(root_canon),
+                         rel, sizeof(rel)) != 0) {
         reply_add_int(r, MD_FS_INVALID_FILENAME);
         return 0;
     }
-    if (lstat(host, &stbuf) != 0) {
+    if (rel[0] == '\0') {
+        /* Never allow deleting the sandbox root itself. */
+        reply_add_int(r, MD_FS_ACCESS_DENIED);
+        return 0;
+    }
+    if (fs_open_parent_nofollow(root_canon, rel, &parent_fd, leaf, sizeof(leaf)) != 0) {
         reply_add_int(r, fs_errno_to_md(errno));
         return 0;
     }
-    if (S_ISDIR(stbuf.st_mode) && recursive) {
-        /* XDELETE of a directory. The vendor daemon walks it in-process; so do
-         * we, one level at a time, via nftw-like recursion implemented in
-         * bounds (see fs_remove_tree). Never using a shell keeps the operation
-         * auditable and immune to name-based injection. */
-        if (fs_remove_tree(host) != 0) {
-            reply_add_int(r, fs_errno_to_md(errno));
-            return 0;
+    if (fstatat(parent_fd, leaf, &stbuf, AT_SYMLINK_NOFOLLOW) != 0) {
+        int saved = errno;
+        close(parent_fd);
+        reply_add_int(r, fs_errno_to_md(saved));
+        return 0;
+    }
+    int rc = 0;
+    int saved_err = 0;
+    if (S_ISDIR(stbuf.st_mode)) {
+        if (!recursive) {
+            saved_err = EISDIR;
+            rc = -1;
+        } else if (fs_remove_tree_fd(parent_fd, leaf, 0) != 0) {
+            saved_err = errno;
+            rc = -1;
         }
-        reply_add_int(r, MD_FS_NO_ERROR);
-        return 0;
+    } else if (unlinkat(parent_fd, leaf, 0) != 0) {
+        saved_err = errno;
+        rc = -1;
     }
-    if (S_ISREG(stbuf.st_mode) && recursive && unlink(host) != 0) {
-        reply_add_int(r, fs_errno_to_md(errno));
-        return 0;
-    }
-    if (unlink(host) != 0) {
-        reply_add_int(r, fs_errno_to_md(errno));
-        return 0;
-    }
-    reply_add_int(r, MD_FS_NO_ERROR);
+    close(parent_fd);
+    reply_add_int(r, (rc == 0) ? MD_FS_NO_ERROR : fs_errno_to_md(saved_err));
     return 0;
 }
 
@@ -887,8 +1081,12 @@ static size_t op_mkdir(struct fs_state *st, struct reply *r, const uint8_t *payl
 {
     const uint8_t *ptr[FS_MAX_ARG_NUM] = { 0 };
     uint32_t alen[FS_MAX_ARG_NUM] = { 0 };
-    char host[512];
+    char root_canon[FS_MAX_PATH_LEN * 2 + 8];
+    char rel[FS_MAX_PATH_LEN * 2 + 2];
+    char leaf[FS_MAX_PATH_LEN + 1];
+    int parent_fd = -1;
     int rc = 0;
+    int saved_err = 0;
 
     if (arg_num < 1 || fs_parse_args(payload, len, arg_num, ptr, alen) != 0) {
         reply_add_int(r, MD_FS_PARAM_ERROR);
@@ -898,19 +1096,39 @@ static size_t op_mkdir(struct fs_state *st, struct reply *r, const uint8_t *payl
         reply_add_int(r, MD_FS_ACCESS_DENIED);
         return 0;
     }
-    if (fs_resolve_path(st->sandbox, ptr[0], alen[0], host, sizeof(host)) != 0) {
+    if (fs_resolve_parts(st->sandbox, ptr[0], alen[0], root_canon, sizeof(root_canon),
+                         rel, sizeof(rel)) != 0) {
         reply_add_int(r, MD_FS_INVALID_FILENAME);
         return 0;
     }
+    if (rel[0] == '\0') {
+        reply_add_int(r, remove ? MD_FS_ACCESS_DENIED : MD_FS_NO_ERROR);
+        return 0;
+    }
+    if (fs_open_parent_nofollow(root_canon, rel, &parent_fd, leaf, sizeof(leaf)) != 0) {
+        reply_add_int(r, fs_errno_to_md(errno));
+        return 0;
+    }
     if (remove) {
-        rc = rmdir(host);
+        rc = unlinkat(parent_fd, leaf, AT_REMOVEDIR);
+        if (rc != 0) {
+            saved_err = errno;
+        }
     } else {
-        rc = mkdir(host, 0770);
-        if (rc != 0 && errno == EEXIST) {
-            rc = 0; /* idempotent, as the modem expects */
+        rc = mkdirat(parent_fd, leaf, 0770);
+        if (rc != 0) {
+            saved_err = errno;
+            if (saved_err == EEXIST) {
+                struct stat stbuf;
+                if (fstatat(parent_fd, leaf, &stbuf, AT_SYMLINK_NOFOLLOW) == 0 &&
+                    S_ISDIR(stbuf.st_mode)) {
+                    rc = 0; /* idempotent when existing target is a real directory */
+                }
+            }
         }
     }
-    reply_add_int(r, (rc == 0) ? MD_FS_NO_ERROR : fs_errno_to_md(errno));
+    close(parent_fd);
+    reply_add_int(r, (rc == 0) ? MD_FS_NO_ERROR : fs_errno_to_md(saved_err));
     return 0;
 }
 
@@ -927,8 +1145,14 @@ static size_t op_rename(struct fs_state *st, struct reply *r, const uint8_t *pay
 {
     const uint8_t *ptr[FS_MAX_ARG_NUM] = { 0 };
     uint32_t alen[FS_MAX_ARG_NUM] = { 0 };
-    char from[512];
-    char to[512];
+    char from_root[FS_MAX_PATH_LEN * 2 + 8];
+    char from_rel[FS_MAX_PATH_LEN * 2 + 2];
+    char from_leaf[FS_MAX_PATH_LEN + 1];
+    char to_root[FS_MAX_PATH_LEN * 2 + 8];
+    char to_rel[FS_MAX_PATH_LEN * 2 + 2];
+    char to_leaf[FS_MAX_PATH_LEN + 1];
+    int from_pfd = -1;
+    int to_pfd = -1;
 
     if (arg_num < 2 || fs_parse_args(payload, len, arg_num, ptr, alen) != 0) {
         reply_add_int(r, MD_FS_PARAM_ERROR);
@@ -938,27 +1162,46 @@ static size_t op_rename(struct fs_state *st, struct reply *r, const uint8_t *pay
         reply_add_int(r, MD_FS_ACCESS_DENIED);
         return 0;
     }
-    if (fs_resolve_path(st->sandbox, ptr[0], alen[0], from, sizeof(from)) != 0 ||
-        fs_resolve_path(st->sandbox, ptr[1], alen[1], to, sizeof(to)) != 0) {
+    if (fs_resolve_parts(st->sandbox, ptr[0], alen[0], from_root, sizeof(from_root),
+                         from_rel, sizeof(from_rel)) != 0 ||
+        fs_resolve_parts(st->sandbox, ptr[1], alen[1], to_root, sizeof(to_root),
+                         to_rel, sizeof(to_rel)) != 0) {
         reply_add_int(r, MD_FS_INVALID_FILENAME);
         return 0;
     }
-    if (rename(from, to) != 0) {
+    if (from_rel[0] == '\0' || to_rel[0] == '\0') {
+        reply_add_int(r, MD_FS_ACCESS_DENIED);
+        return 0;
+    }
+    if (fs_open_parent_nofollow(from_root, from_rel, &from_pfd, from_leaf, sizeof(from_leaf)) != 0) {
         reply_add_int(r, fs_errno_to_md(errno));
         return 0;
     }
-    reply_add_int(r, MD_FS_NO_ERROR);
+    if (fs_open_parent_nofollow(to_root, to_rel, &to_pfd, to_leaf, sizeof(to_leaf)) != 0) {
+        int saved = errno;
+        close(from_pfd);
+        reply_add_int(r, fs_errno_to_md(saved));
+        return 0;
+    }
+    int rc = renameat(from_pfd, from_leaf, to_pfd, to_leaf);
+    int saved_err = (rc != 0) ? errno : 0;
+    close(from_pfd);
+    close(to_pfd);
+    reply_add_int(r, (rc == 0) ? MD_FS_NO_ERROR : fs_errno_to_md(saved_err));
     return 0;
 }
 
 /* Count entries of a directory (non-recursive), as FS_CCCI_OP_COUNT does. */
-static int count_dir_entries(const char *host, uint32_t *out)
+static int count_dir_entries_fd(int dfd, uint32_t *out)
 {
-    DIR *d = opendir(host);
+    DIR *d = fdopendir(dfd);
     struct dirent *ent;
     uint32_t n = 0;
 
     if (d == NULL) {
+        int saved = errno;
+        close(dfd);
+        errno = saved;
         return -1;
     }
     while ((ent = readdir(d)) != NULL) {
@@ -977,7 +1220,8 @@ static size_t op_count(struct fs_state *st, struct reply *r, const uint8_t *payl
 {
     const uint8_t *ptr[FS_MAX_ARG_NUM] = { 0 };
     uint32_t alen[FS_MAX_ARG_NUM] = { 0 };
-    char host[512];
+    char root_canon[FS_MAX_PATH_LEN * 2 + 8];
+    char rel[FS_MAX_PATH_LEN * 2 + 2];
     uint32_t n = 0;
 
     if (arg_num < 1 || fs_parse_args(payload, len, arg_num, ptr, alen) != 0) {
@@ -985,12 +1229,19 @@ static size_t op_count(struct fs_state *st, struct reply *r, const uint8_t *payl
         reply_add_u32(r, 0);
         return 0;
     }
-    if (fs_resolve_path(st->sandbox, ptr[0], alen[0], host, sizeof(host)) != 0) {
+    if (fs_resolve_parts(st->sandbox, ptr[0], alen[0], root_canon, sizeof(root_canon),
+                         rel, sizeof(rel)) != 0) {
         reply_add_int(r, MD_FS_INVALID_FILENAME);
         reply_add_u32(r, 0);
         return 0;
     }
-    if (count_dir_entries(host, &n) != 0) {
+    int dfd = fs_open_dir_nofollow(root_canon, rel);
+    if (dfd < 0) {
+        reply_add_int(r, fs_errno_to_md(errno));
+        reply_add_u32(r, 0);
+        return 0;
+    }
+    if (count_dir_entries_fd(dfd, &n) != 0) {
         reply_add_int(r, fs_errno_to_md(errno));
         reply_add_u32(r, 0);
         return 0;
@@ -1017,6 +1268,14 @@ static size_t op_diskinfo(struct fs_state *st, struct reply *r)
     return 0;
 }
 
+static int fs_pattern_matches(const char *pattern, const char *name)
+{
+    if (strcmp(pattern, "*") == 0 || strcmp(pattern, "*.*") == 0) {
+        return 1;
+    }
+    return fnmatch(pattern, name, 0) == 0;
+}
+
 /* FINDFIRST: <path>,<pattern>. Opens a directory handle and returns the first
  * matching entry as <name>,<size>,<attributes>. */
 static size_t op_findfirst(struct fs_state *st, struct reply *r, const uint8_t *payload,
@@ -1024,26 +1283,33 @@ static size_t op_findfirst(struct fs_state *st, struct reply *r, const uint8_t *
 {
     const uint8_t *ptr[FS_MAX_ARG_NUM] = { 0 };
     uint32_t alen[FS_MAX_ARG_NUM] = { 0 };
-    char host[512];
+    char root_canon[FS_MAX_PATH_LEN * 2 + 8];
+    char rel[FS_MAX_PATH_LEN * 2 + 2];
     char pattern[64] = "*";
     int slot = -1;
 
+    if (st->find_table == NULL) {
+        reply_add_int(r, MD_FS_ERROR_RESERVED);
+        return 0;
+    }
     if (arg_num < 1 || fs_parse_args(payload, len, arg_num, ptr, alen) != 0) {
         reply_add_int(r, MD_FS_PARAM_ERROR);
         return 0;
     }
     if (arg_num >= 2 && alen[1] > 0) {
-        if (fs_decode_modem_path(ptr[1], alen[1], pattern, sizeof(pattern)) != 0) {
+        if (fs_decode_modem_path(ptr[1], alen[1], pattern, sizeof(pattern)) != 0 ||
+            strchr(pattern, '/') != NULL) {
             reply_add_int(r, MD_FS_PARAM_ERROR);
             return 0;
         }
     }
-    if (fs_resolve_path(st->sandbox, ptr[0], alen[0], host, sizeof(host)) != 0) {
+    if (fs_resolve_parts(st->sandbox, ptr[0], alen[0], root_canon, sizeof(root_canon),
+                         rel, sizeof(rel)) != 0) {
         reply_add_int(r, MD_FS_INVALID_FILENAME);
         return 0;
     }
     for (int i = 0; i < FS_MAX_FIND_HANDLES; i++) {
-        if (!g_find[i].used) {
+        if (!st->find_table[i].used) {
             slot = i;
             break;
         }
@@ -1052,28 +1318,33 @@ static size_t op_findfirst(struct fs_state *st, struct reply *r, const uint8_t *
         reply_add_int(r, MD_FS_ERROR_RESERVED);
         return 0;
     }
-    g_find[slot].dir = opendir(host);
-    if (g_find[slot].dir == NULL) {
+    int dfd = fs_open_dir_nofollow(root_canon, rel);
+    if (dfd < 0) {
         reply_add_int(r, fs_errno_to_md(errno));
         return 0;
     }
-    g_find[slot].used = 1;
-    snprintf(g_find[slot].pattern, sizeof(g_find[slot].pattern), "%s", pattern);
-    snprintf(g_find[slot].host_dir, sizeof(g_find[slot].host_dir), "%s", host);
+    st->find_table[slot].dir = fdopendir(dfd);
+    if (st->find_table[slot].dir == NULL) {
+        int saved = errno;
+        close(dfd);
+        reply_add_int(r, fs_errno_to_md(saved));
+        return 0;
+    }
+    st->find_table[slot].used = 1;
+    snprintf(st->find_table[slot].pattern, sizeof(st->find_table[slot].pattern), "%s", pattern);
 
     /* First entry. */
     struct dirent *ent;
-    while ((ent = readdir(g_find[slot].dir)) != NULL) {
-        char name[768];
+    int dir_fd = dirfd(st->find_table[slot].dir);
+    while ((ent = readdir(st->find_table[slot].dir)) != NULL) {
         struct stat stbuf;
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
-        if (strcmp(pattern, "*") != 0 && strcmp(pattern, ent->d_name) != 0) {
+        if (!fs_pattern_matches(pattern, ent->d_name)) {
             continue;
         }
-        snprintf(name, sizeof(name), "%s/%s", host, ent->d_name);
-        if (lstat(name, &stbuf) != 0) {
+        if (fstatat(dir_fd, ent->d_name, &stbuf, AT_SYMLINK_NOFOLLOW) != 0) {
             continue;
         }
         reply_add_int(r, slot + 1);
@@ -1082,14 +1353,15 @@ static size_t op_findfirst(struct fs_state *st, struct reply *r, const uint8_t *
         reply_add_u32(r, (uint32_t)host_mode_to_dos(stbuf.st_mode));
         return 0;
     }
-    closedir(g_find[slot].dir);
-    g_find[slot].dir = NULL;
-    g_find[slot].used = 0;
+    closedir(st->find_table[slot].dir);
+    st->find_table[slot].dir = NULL;
+    st->find_table[slot].used = 0;
     reply_add_int(r, MD_FS_NO_MORE_FILES);
     return 0;
 }
 
-static size_t op_findnext(struct reply *r, const uint8_t *payload, size_t len, uint32_t arg_num)
+static size_t op_findnext(struct fs_state *st, struct reply *r, const uint8_t *payload,
+                          size_t len, uint32_t arg_num)
 {
     const uint8_t *ptr[FS_MAX_ARG_NUM] = { 0 };
     uint32_t alen[FS_MAX_ARG_NUM] = { 0 };
@@ -1097,27 +1369,31 @@ static size_t op_findnext(struct reply *r, const uint8_t *payload, size_t len, u
     int slot;
     struct dirent *ent;
 
+    if (st->find_table == NULL) {
+        reply_add_int(r, MD_FS_INVALID_FILE_HANDLE);
+        return 0;
+    }
     if (arg_num < 1 || fs_parse_args(payload, len, arg_num, ptr, alen) != 0 || alen[0] < 4) {
         reply_add_int(r, MD_FS_PARAM_ERROR);
         return 0;
     }
     memcpy(&handle, ptr[0], 4);
     slot = handle - 1;
-    if (slot < 0 || slot >= FS_MAX_FIND_HANDLES || !g_find[slot].used || g_find[slot].dir == NULL) {
+    if (slot < 0 || slot >= FS_MAX_FIND_HANDLES || !st->find_table[slot].used ||
+        st->find_table[slot].dir == NULL) {
         reply_add_int(r, MD_FS_INVALID_FILE_HANDLE);
         return 0;
     }
-    while ((ent = readdir(g_find[slot].dir)) != NULL) {
-        char name[768];
+    int dir_fd = dirfd(st->find_table[slot].dir);
+    while ((ent = readdir(st->find_table[slot].dir)) != NULL) {
         struct stat stbuf;
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
-        if (strcmp(g_find[slot].pattern, "*") != 0 && strcmp(g_find[slot].pattern, ent->d_name) != 0) {
+        if (!fs_pattern_matches(st->find_table[slot].pattern, ent->d_name)) {
             continue;
         }
-        snprintf(name, sizeof(name), "%s/%s", g_find[slot].host_dir, ent->d_name);
-        if (lstat(name, &stbuf) != 0) {
+        if (fstatat(dir_fd, ent->d_name, &stbuf, AT_SYMLINK_NOFOLLOW) != 0) {
             continue;
         }
         reply_add_int(r, MD_FS_NO_ERROR);
@@ -1130,28 +1406,33 @@ static size_t op_findnext(struct reply *r, const uint8_t *payload, size_t len, u
     return 0;
 }
 
-static size_t op_findclose(struct reply *r, const uint8_t *payload, size_t len, uint32_t arg_num)
+static size_t op_findclose(struct fs_state *st, struct reply *r, const uint8_t *payload,
+                           size_t len, uint32_t arg_num)
 {
     const uint8_t *ptr[FS_MAX_ARG_NUM] = { 0 };
     uint32_t alen[FS_MAX_ARG_NUM] = { 0 };
     int32_t handle;
     int slot;
 
+    if (st->find_table == NULL) {
+        reply_add_int(r, MD_FS_INVALID_FILE_HANDLE);
+        return 0;
+    }
     if (arg_num < 1 || fs_parse_args(payload, len, arg_num, ptr, alen) != 0 || alen[0] < 4) {
         reply_add_int(r, MD_FS_PARAM_ERROR);
         return 0;
     }
     memcpy(&handle, ptr[0], 4);
     slot = handle - 1;
-    if (slot < 0 || slot >= FS_MAX_FIND_HANDLES || !g_find[slot].used) {
+    if (slot < 0 || slot >= FS_MAX_FIND_HANDLES || !st->find_table[slot].used) {
         reply_add_int(r, MD_FS_INVALID_FILE_HANDLE);
         return 0;
     }
-    if (g_find[slot].dir != NULL) {
-        closedir(g_find[slot].dir);
-        g_find[slot].dir = NULL;
+    if (st->find_table[slot].dir != NULL) {
+        closedir(st->find_table[slot].dir);
+        st->find_table[slot].dir = NULL;
     }
-    g_find[slot].used = 0;
+    st->find_table[slot].used = 0;
     reply_add_int(r, MD_FS_NO_ERROR);
     return 0;
 }
@@ -1190,19 +1471,19 @@ static size_t op_cmpt_read(struct fs_state *st, struct reply *r, const uint8_t *
     if (arg_num >= 4 && alen[3] >= 4) {
         memcpy(&want, ptr[3], 4);
     }
-    if (want < 0 || want > FS_MAX_BUF_SIZE - 128) {
-        want = FS_MAX_BUF_SIZE - 128;
-    }
-    if (fs_resolve_path(st->sandbox, ptr[0], alen[0], host, sizeof(host)) != 0) {
-        reply_add_int(r, MD_FS_INVALID_FILENAME);
+    if (want < 0 || offset < 0) {
+        reply_add_int(r, MD_FS_PARAM_ERROR);
         reply_add_u32(r, 0);
         reply_add(r, NULL, 0);
         return 0;
     }
-    fd = open(host, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (want > FS_MAX_BUF_SIZE - 128) {
+        want = FS_MAX_BUF_SIZE - 128;
+    }
+    fd = open_modem_path(st, ptr[0], alen[0], MD_FS_READ_ONLY, host, sizeof(host), NULL);
     if (fd < 0) {
-        FS_LOG("cmpt_Read, open fail: %s", host);
-        reply_add_int(r, fs_errno_to_md(errno));
+        FS_LOG("cmpt_Read, open fail: %s (%d)", host, fd);
+        reply_add_int(r, fd);
         reply_add_u32(r, 0);
         reply_add(r, NULL, 0);
         return 0;
@@ -1253,7 +1534,8 @@ size_t fs_handle_request(struct fs_state *st, const struct fs_stream_pkt_hdr *re
 {
     struct reply r;
 
-    if (st == NULL || req == NULL || resp == NULL || resp_max < FS_MAX_PACKET_SIZE) {
+    if (st == NULL || st->sandbox == NULL || req == NULL || resp == NULL ||
+        resp_max < FS_MAX_PACKET_SIZE || (pay_len > 0 && payload == NULL)) {
         return 0;
     }
     reply_init(&r, resp, resp_max, req);
@@ -1320,10 +1602,10 @@ size_t fs_handle_request(struct fs_state *st, const struct fs_stream_pkt_hdr *re
             (void)op_findfirst(st, &r, payload, pay_len, req->arg_num);
             break;
         case FS_CCCI_OP_FINDNEXT:
-            (void)op_findnext(&r, payload, pay_len, req->arg_num);
+            (void)op_findnext(st, &r, payload, pay_len, req->arg_num);
             break;
         case FS_CCCI_OP_FINDCLOSE:
-            (void)op_findclose(&r, payload, pay_len, req->arg_num);
+            (void)op_findclose(st, &r, payload, pay_len, req->arg_num);
             break;
         case FS_CCCI_OP_CMPT_READ:
         case FS_CCCI_OP_CMPT_READ_V2:
@@ -1332,15 +1614,19 @@ size_t fs_handle_request(struct fs_state *st, const struct fs_stream_pkt_hdr *re
         case FS_CCCI_OP_TRUNCATE: {
             const uint8_t *ptr[FS_MAX_ARG_NUM] = { 0 };
             uint32_t alen[FS_MAX_ARG_NUM] = { 0 };
-            int32_t handle, size;
+            int32_t handle = 0, size = 0;
             int fd;
             if (req->arg_num < 2 || fs_parse_args(payload, pay_len, req->arg_num, ptr, alen) != 0 ||
-                alen[0] < 4) {
+                alen[0] < 4 || alen[1] < 4) {
                 reply_add_int(&r, MD_FS_PARAM_ERROR);
                 break;
             }
-            memcpy(&handle, ptr[0], 4);
-            size = (alen[1] >= 4) ? (int32_t)((const uint32_t *)ptr[1])[0] : 0;
+            memcpy(&handle, ptr[0], sizeof(handle));
+            memcpy(&size, ptr[1], sizeof(size));
+            if (size < 0) {
+                reply_add_int(&r, MD_FS_PARAM_ERROR);
+                break;
+            }
             fd = handle_get(st, handle);
             if (fd < 0) {
                 reply_add_int(&r, MD_FS_INVALID_FILE_HANDLE);
@@ -1445,6 +1731,69 @@ FSD_TESTABLE void bootstrap_dirs(int md_id)
     }
 }
 
+static int fs_parse_md_id_str(const char *s, int *out)
+{
+    if (s == NULL || s[0] == '\0' || out == NULL) {
+        return -1;
+    }
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < INT_MIN || v > INT_MAX) {
+        return -1;
+    }
+    if (v != 0 && v != 1 && v != 2 && v != 4) {
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
+int fs_parse_cli_args(int argc, char **argv, int *md_id_out, int *verbose_out, int *help_out)
+{
+    int md_id = 0;
+    int verbose = 0;
+    int help = 0;
+    int md_seen = 0;
+
+    if (md_id_out == NULL || verbose_out == NULL || help_out == NULL) {
+        return -1;
+    }
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a == NULL) {
+            return -1;
+        }
+        if (strcmp(a, "-v") == 0) {
+            verbose = 1;
+        } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            help = 1;
+        } else if (strcmp(a, "-m") == 0) {
+            if (i + 1 >= argc || fs_parse_md_id_str(argv[i + 1], &md_id) != 0) {
+                return -1;
+            }
+            md_seen = 1;
+            i++;
+        } else if (strncmp(a, "-m", 2) == 0 && a[2] != '\0') {
+            if (fs_parse_md_id_str(a + 2, &md_id) != 0) {
+                return -1;
+            }
+            md_seen = 1;
+        } else if (a[0] == '-') {
+            return -1;
+        } else {
+            if (md_seen || fs_parse_md_id_str(a, &md_id) != 0) {
+                return -1;
+            }
+            md_seen = 1;
+        }
+    }
+    *md_id_out = md_id;
+    *verbose_out = verbose;
+    *help_out = help;
+    return 0;
+}
+
 #ifndef REMEIZU_FSD_NO_MAIN
 
 static void on_signal(int sig)
@@ -1492,24 +1841,44 @@ static int write_packet(int fd, const uint8_t *buf, size_t len)
     return 0;
 }
 
+static const char *ccci_dev_for_md(int md_id)
+{
+    switch (md_id) {
+        case 0:
+            return "/dev/ccci_fs";
+        case 1:
+            return "/dev/ccci2_fs";
+        case 2:
+            return "/dev/ccci3_fs";
+        case 4:
+            return "/dev/ccci5_fs";
+        default:
+            return NULL;
+    }
+}
+
 int main(int argc, char **argv)
 {
     struct fs_sandbox sb;
     int md_id = 0;
+    int verbose = 0;
+    int help = 0;
     int fd;
     const char *dev;
     uint8_t *rx = NULL;
     uint8_t *tx = NULL;
     unsigned int smem_len = 0;
 
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-v") == 0) {
-            g_state.verbose = 1;
-        } else if (i == argc - 1 || argv[i][0] != '-') {
-            md_id = atoi(argv[i]);
-        }
+    if (fs_parse_cli_args(argc, argv, &md_id, &verbose, &help) != 0) {
+        fprintf(stderr, "Usage: %s [-v] [-m <0|1|2|4>]\n", argv[0]);
+        return 2;
     }
-    if (md_id < 0 || md_id > 4) {
+    if (help) {
+        fprintf(stderr, "Usage: %s [-v] [-m <0|1|2|4>]\n", argv[0]);
+        return 0;
+    }
+    dev = ccci_dev_for_md(md_id);
+    if (dev == NULL) {
         fprintf(stderr, "remeizu_ccci_fsd: Invalid md sys id(%d)!\n", md_id);
         return 2;
     }
@@ -1521,20 +1890,24 @@ int main(int argc, char **argv)
     if (fs_state_init(&g_state, &sb) != 0) {
         return 1;
     }
-    g_state.verbose = g_state.verbose || (getenv("REMEIZU_FSD_VERBOSE") != NULL);
+    g_state.verbose = verbose || (getenv("REMEIZU_FSD_VERBOSE") != NULL);
     bootstrap_dirs(md_id);
 
-    dev = (md_id == 0) ? "/dev/ccci_fs" : (md_id == 1) ? "/dev/ccci2_fs" : "/dev/ccci3_fs";
     fd = -1;
+    int last_open_errno = ENOENT;
     for (int attempt = 0; attempt < 40 && !g_stop; attempt++) {
         fd = open(dev, O_RDWR | O_CLOEXEC);
         if (fd >= 0) {
             break;
         }
-        usleep(250000);
+        last_open_errno = errno;
+        if (attempt + 1 < 40) {
+            usleep(250000);
+        }
     }
     if (fd < 0) {
-        fprintf(stderr, "remeizu_ccci_fsd: fail to open %s: %s\n", dev, strerror(errno));
+        fprintf(stderr, "remeizu_ccci_fsd: fail to open %s: %s\n", dev, strerror(last_open_errno));
+        fs_state_fini(&g_state);
         return 1;
     }
     /* Vendor: 0x4b01 then 0x80044b02. Both optional. */
@@ -1554,6 +1927,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "remeizu_ccci_fsd: Main: [error]malloc buffer fail\n");
         free(rx);
         free(tx);
+        fs_state_fini(&g_state);
         close(fd);
         return 1;
     }
@@ -1572,10 +1946,15 @@ int main(int argc, char **argv)
             FS_LOG("dropping packet on channel %u", h.hdr.channel);
             continue;
         }
-        if (h.hdr.data[1] != 0 && h.hdr.data[1] != (uint32_t)n) {
-            FS_LOG("Wrong packet data length: %u (read %zd)", h.hdr.data[1], n);
+        size_t pkt_len = (size_t)n;
+        if (h.hdr.data[1] != 0) {
+            if (h.hdr.data[1] < FS_PACKET_PREFIX_LEN || h.hdr.data[1] > (uint32_t)n) {
+                FS_LOG("Wrong packet data length: %u (read %zd)", h.hdr.data[1], n);
+                continue;
+            }
+            pkt_len = h.hdr.data[1];
         }
-        size_t pay_len = (size_t)n - FS_PACKET_PREFIX_LEN;
+        size_t pay_len = pkt_len - FS_PACKET_PREFIX_LEN;
         size_t out = fs_handle_request(&g_state, &h, rx + FS_PACKET_PREFIX_LEN, pay_len, tx,
                                        FS_MAX_PACKET_SIZE);
         if (out > 0) {

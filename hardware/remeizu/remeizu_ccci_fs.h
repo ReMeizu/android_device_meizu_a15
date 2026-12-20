@@ -92,4 +92,7 @@ int fs_errno_to_md(int err);
 int fs_decode_modem_path(const uint8_t *raw, uint32_t raw_len, char *out, size_t out_max);
 int fs_canonicalize(const char *in, char *out, size_t out_max);
 
+/* CLI parser (exposed so host tests can verify -m / -v / invalid-arg handling). */
+int fs_parse_cli_args(int argc, char **argv, int *md_id_out, int *verbose_out, int *help_out);
+
 #endif /* REMEIZU_CCCI_FS_H */

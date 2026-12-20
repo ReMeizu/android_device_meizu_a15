@@ -136,48 +136,54 @@ static const char *at_trim(const char *s)
 
 struct at_csv {
     const char *p;
+    int started;
+    int ended;
 };
 
 static void at_csv_init(struct at_csv *csv, const char *line)
 {
     csv->p = line;
+    csv->started = 0;
+    csv->ended = 0;
 }
 
 /* Extract the next element. Returns 1 if an element was produced, 0 if the
  * input is exhausted. Elements are unquoted; an empty element yields "". */
 static int at_csv_next(struct at_csv *csv, char *out, size_t out_size)
 {
-    if (csv->p == NULL || out == NULL || out_size == 0) {
+    if (csv->p == NULL || out == NULL || out_size == 0 || csv->ended) {
         return 0;
     }
     size_t o = 0;
     int quoted = 0;
 
-    /*
-     * 27.007 responses look like "+COPS: <a>,<b>". A caller may hand us either
-     * the whole line (starting at '+') or the remainder after the tag (starting
-     * at ':'). Either way the response tag and separator are not fields, and
-     * counting them would shift every field by one - turning the operator name
-     * into its numeric code and the APN into its CID.
-     */
-    if (*csv->p == '+') {
-        while (*csv->p != '\0' && *csv->p != ':') {
+    if (!csv->started) {
+        csv->started = 1;
+        /*
+         * 27.007 responses look like "+COPS: <a>,<b>". Strip a leading "+TAG:"
+         * or ":" separator once, before reading field 0. Never strip '+' on
+         * subsequent fields, or unquoted "+7916..." phone numbers get eaten.
+         */
+        if (*csv->p == '+') {
+            const char *colon = strchr(csv->p, ':');
+            if (colon != NULL) {
+                csv->p = colon + 1;
+            }
+        } else if (*csv->p == ':') {
             csv->p++;
         }
-    }
-    if (*csv->p == ':') {
-        csv->p++;
-    }
-    while (*csv->p == ' ' || *csv->p == '\t') {
-        csv->p++;
-    }
-
-    /* Skip a single separating comma, if this is not the first element. */
-    if (*csv->p == ',') {
-        csv->p++;
-    } else if (*csv->p == '\0') {
-        out[0] = '\0';
-        return 0;
+        while (*csv->p == ' ' || *csv->p == '\t') {
+            csv->p++;
+        }
+        if (*csv->p == '\0') {
+            csv->ended = 1;
+            out[0] = '\0';
+            return 0;
+        }
+    } else {
+        while (*csv->p == ' ' || *csv->p == '\t') {
+            csv->p++;
+        }
     }
 
     while (*csv->p) {
@@ -208,6 +214,8 @@ static int at_csv_next(struct at_csv *csv, char *out, size_t out_size)
 
     if (*csv->p == ',') {
         csv->p++;
+    } else {
+        csv->ended = 1;
     }
     return 1;
 }
@@ -273,17 +281,24 @@ static size_t at_ucs2_hex_to_utf8(const char *hex, char *out, size_t out_size)
         if (ch == 0) {
             break;
         }
-        /* Surrogate pairs: combine into one code point. */
-        if (ch >= 0xD800 && ch <= 0xDBFF && p[4] && p[5] && p[6] && p[7]) {
+        /* Surrogate pairs: combine into one code point; reject unpaired surrogates. */
+        if (ch >= 0xD800 && ch <= 0xDBFF) {
+            if (!(p[4] && p[5] && p[6] && p[7])) {
+                break;
+            }
             int a = at_hexval(p[4]), b = at_hexval(p[5]);
             int c = at_hexval(p[6]), d = at_hexval(p[7]);
-            if (a >= 0 && b >= 0 && c >= 0 && d >= 0) {
-                uint32_t low = (uint32_t)((a << 12) | (b << 8) | (c << 4) | d);
-                if (low >= 0xDC00 && low <= 0xDFFF) {
-                    ch = 0x10000 + ((ch - 0xD800) << 10) + (low - 0xDC00);
-                    p += 4;
-                }
+            if (a < 0 || b < 0 || c < 0 || d < 0) {
+                break;
             }
+            uint32_t low = (uint32_t)((a << 12) | (b << 8) | (c << 4) | d);
+            if (low < 0xDC00 || low > 0xDFFF) {
+                break;
+            }
+            ch = 0x10000 + ((ch - 0xD800) << 10) + (low - 0xDC00);
+            p += 4;
+        } else if (ch >= 0xDC00 && ch <= 0xDFFF) {
+            break;
         }
         if (ch < 0x80) {
             if (o + 1 >= out_size) {
@@ -407,33 +422,37 @@ static int at_parse_reg_line(const char *line, const char *prefix, struct at_reg
         return 0;
     }
     /*
-     * "+CREG: <n>,<stat>[,"<lac>","<ci>"[,<AcT>]]" (and the +CGREG/+CEREG
-     * equivalents). The scanner strips the tag, so the first field is <n>
-     * (the unsolicited-reporting mode) and <stat> is the second field.
-     * Some basebands omit <n> when the value is unchanged since AT+CREG=3;
-     * treat a lone field as <stat> directly.
+     * Solicited response: "+CREG: <n>,<stat>[,"<lac>","<ci>"[,<AcT>]]"
+     * Unsolicited URC:    "+CREG: <stat>[,"<lac>","<ci>"[,<AcT>]]"
+     * Distinguish the two by checking whether the second token is quoted
+     * (i.e. "<lac>") or an unquoted <stat> integer (0..5).
      */
     at_csv_init(&csv, line + strlen(prefix));
     {
         struct at_csv look = csv;
         int first = -1;
         int second = -1;
-        int has_second;
+        int second_is_stat = 0;
 
         if (!at_csv_int(&look, &first)) {
             return 0;
         }
-        has_second = at_csv_int(&look, &second);
-        if (!has_second) {
-            /* Single-field form: "<stat>". */
-            stat = first;
-        } else {
-            stat = second;
+        const char *p2 = look.p;
+        while (p2 && (*p2 == ' ' || *p2 == '\t')) {
+            p2++;
         }
-        /* Advance the real stream by the number of fields consumed. */
+        if (!look.ended && p2 && *p2 != '"' && *p2 != '\0' && *p2 != ',') {
+            struct at_csv look2 = look;
+            if (at_csv_int(&look2, &second) && second >= 0 && second <= 5) {
+                second_is_stat = 1;
+            }
+        }
         (void)at_csv_int(&csv, &first);
-        if (has_second) {
+        if (second_is_stat) {
             (void)at_csv_int(&csv, &second);
+            stat = second;
+        } else {
+            stat = first;
         }
     }
     if (stat < 0 || stat > 5) {
@@ -509,11 +528,20 @@ static void at_decode_text(const char *in, char *out, size_t out_size)
         out[0] = '\0';
         return;
     }
-    at_ucs2_hex_to_utf8(in, out, out_size);
-    if (out[0] == '\0' && in[0] != '\0') {
-        /* Not valid UCS-2 hex: plain ASCII. */
-        at_strcpy(out, out_size, in);
+    size_t len = strlen(in);
+    int all_hex = (len >= 4 && (len % 4) == 0);
+    for (size_t i = 0; all_hex && i < len; i++) {
+        if (at_hexval(in[i]) < 0) {
+            all_hex = 0;
+        }
     }
+    if (all_hex) {
+        size_t decoded = at_ucs2_hex_to_utf8(in, out, out_size);
+        if (decoded > 0) {
+            return;
+        }
+    }
+    at_strcpy(out, out_size, in);
 }
 
 /* +COPS: <stat>,<format>,[<oper>],[<act>] */
@@ -606,17 +634,35 @@ static void at_handle_ussd(struct at_engine *e, const char *p)
             u.dcs = 15;
         }
     }
-    if (u.dcs == 72 || u.dcs == 68 || u.dcs == 4) {
-        at_ucs2_hex_to_utf8(text, u.text, sizeof(u.text));
-        if (u.text[0] == '\0' && text[0] != '\0') {
-            at_strcpy(u.text, sizeof(u.text), text);
-        }
+    if (u.dcs == 72 || u.dcs == 68 || u.dcs == 8 || u.dcs == 4 ||
+        (((u.dcs & 0xC0) == 0x00) && ((u.dcs & 0x0C) == 0x08))) {
+        at_decode_text(text, u.text, sizeof(u.text));
     } else {
         at_strcpy(u.text, sizeof(u.text), text);
     }
     if (e->cb.on_ussd) {
         e->cb.on_ussd(e->cb.ctx, &u);
     }
+}
+
+/* +CTZE: <tz>,<dst>,"<time>" (TS 27.007 §8.41) or single "<yy/MM/dd,hh:mm:ss+zz>" */
+static void at_handle_ctze(struct at_engine *e, const char *p)
+{
+    struct at_csv csv;
+    char f0[40] = "", f1[16] = "", f2[40] = "";
+
+    at_csv_init(&csv, p);
+    if (!at_csv_next(&csv, f0, sizeof(f0)) || f0[0] == '\0') {
+        return;
+    }
+    if (at_csv_next(&csv, f1, sizeof(f1)) && at_csv_next(&csv, f2, sizeof(f2)) && f2[0] != '\0') {
+        at_strcpy(e->time_report.tz, sizeof(e->time_report.tz), f0);
+        snprintf(e->time_report.timestamp, sizeof(e->time_report.timestamp),
+                 "%.24s%.8s,%.4s", f2, f0, f1);
+    } else {
+        at_strcpy(e->time_report.timestamp, sizeof(e->time_report.timestamp), f0);
+    }
+    e->time_report.valid = 1;
 }
 
 /* +CMT: [,<alpha>,]<stat>,<length> ... TPDU arrives on the following line. */
@@ -746,7 +792,8 @@ static int at_dispatch_urc(struct at_engine *e, const char *line)
         at_handle_ussd(e, p ? p + 1 : "");
         return 1;
     }
-    if (at_starts_with(line, "+CMT") || at_starts_with(line, "+CBM")) {
+    if (at_starts_with(line, "+CMT") || at_starts_with(line, "+CBM") ||
+        at_starts_with(line, "+CDS")) {
         /* The TPDU arrives on the following line; remember that. */
         e->sms_pending = 1;
         return 1;
@@ -761,10 +808,8 @@ static int at_dispatch_urc(struct at_engine *e, const char *line)
         return 1;
     }
     if (at_starts_with(line, "+CTZE")) {
-        at_copy_field(line + strlen("+CTZE"), e->time_report.timestamp,
-                      sizeof(e->time_report.timestamp));
-        e->time_report.valid = 1;
-        if (e->cb.on_time) {
+        at_handle_ctze(e, line + strlen("+CTZE"));
+        if (e->cb.on_time && e->time_report.valid) {
             e->cb.on_time(e->cb.ctx, &e->time_report);
         }
         return 1;
@@ -828,8 +873,9 @@ static void at_cache_informational(struct at_engine *e, const char *line)
         at_handle_ussd(e, p ? p + 1 : line);
         return;
     }
-    if (at_starts_with(line, "+CMT") || at_starts_with(line, "+CBM")) {
-        /* The PDU that follows is handled after the command completes. */
+    if (at_starts_with(line, "+CMT") || at_starts_with(line, "+CBM") ||
+        at_starts_with(line, "+CDS")) {
+        /* The PDU that follows is handled as an unsolicited SMS delivery. */
         e->sms_pending = 1;
         return;
     }
@@ -888,9 +934,7 @@ static void at_cache_informational(struct at_engine *e, const char *line)
                       sizeof(e->time_report.tz));
         e->time_report.valid = 1;
     } else if (at_starts_with(line, "+CTZE")) {
-        at_strcpy(e->time_report.timestamp, sizeof(e->time_report.timestamp),
-                  at_trim(line + strlen("+CTZE")));
-        e->time_report.valid = 1;
+        at_handle_ctze(e, line + strlen("+CTZE"));
     }
 }
 
@@ -987,23 +1031,20 @@ static void at_process_line(struct at_engine *e, const char *line_in)
         return;
     }
 
-    /* The TPDU following a +CMT/+CBM header is never a command response, even
-     * when a command happens to be in flight (which is the normal case: the
-     * RIL keeps the AT channel busy). Check it before anything else. */
+    /* The TPDU following a +CMT/+CBM/+CDS header is never a command response,
+     * even when a command happens to be in flight (which is the normal case:
+     * the RIL keeps the AT channel busy). Check it before anything else. */
     if (e->sms_pending) {
         e->sms_pending = 0;
         /*
-         * The line after a +CMT header is the TPDU. Anything that is not
-         * plausible hex is a desynchronised modem; drop it rather than pass a
-         * corrupt PDU to the framework (which trusts its length field).
+         * The line after a +CMT/+CBM/+CDS header is the TPDU. Anything that is
+         * not plausible hex is a desynchronised modem; drop it rather than pass
+         * a corrupt PDU to the framework (which trusts its length field).
+         * Never forward unsolicited SMS PDUs into an unrelated in-flight
+         * command's on_response callback.
          */
         if (at_is_hex_line(line)) {
             at_handle_sms(e, line);
-            /* A "+CMGR: <stat>,<len>" read may be in flight; its TPDU is this
-             * very line, so hand it on as well instead of swallowing it. */
-            if (at_any_pending(e) && e->cb.on_response) {
-                e->cb.on_response(e->cb.ctx, at_slot_for_line(e), line);
-            }
             return;
         }
         if (e->cb.on_unknown_urc) {
@@ -1012,11 +1053,12 @@ static void at_process_line(struct at_engine *e, const char *line_in)
     }
 
     /*
-     * A +CMT/+CBM header is followed by a TPDU that belongs to the notification,
-     * never to the command in flight. Record that before the "is a command
-     * waiting?" branch below, or a busy AT channel loses incoming SMS.
+     * A +CMT/+CBM/+CDS header is followed by a TPDU that belongs to the
+     * notification, never to the command in flight. Record that before the
+     * "is a command waiting?" branch below, or a busy AT channel loses incoming SMS.
      */
-    if (at_starts_with(line, "+CMT") || at_starts_with(line, "+CBM")) {
+    if (at_starts_with(line, "+CMT") || at_starts_with(line, "+CBM") ||
+        at_starts_with(line, "+CDS")) {
         e->sms_pending = 1;
         return;
     }
@@ -1549,11 +1591,11 @@ int remeizu_at_parse_csq(const char *line, int *rssi_dbm, int *ber)
     }
     (void)at_csv_int(&csv, &ber_val);
     if (rssi_dbm) {
-        /* 27.007: rssi 0 == -113 dBm, 2 dBm per step, 99 == unknown. */
-        *rssi_dbm = (rssi == 99) ? 0x7FFFFFFF : -113 + 2 * rssi;
+        /* 27.007: rssi 0..31 == -113..-51 dBm, 2 dBm per step, 99/out-of-range == unknown. */
+        *rssi_dbm = (rssi >= 0 && rssi <= 31) ? (-113 + 2 * rssi) : 0x7FFFFFFF;
     }
     if (ber) {
-        *ber = ber_val;
+        *ber = (ber_val >= 0 && ber_val <= 7) ? ber_val : 99;
     }
     return 0;
 }
@@ -1767,12 +1809,17 @@ int remeizu_at_parse_cgpaddr_line(const char *line, int *cid, char *ip, size_t i
 
 size_t remeizu_at_bcd_swap(const char *digits, char *out, size_t out_size, int final_type)
 {
-    size_t n = strlen(digits);
+    size_t n;
     size_t o = 0;
 
-    if (out_size == 0) {
+    if (out == NULL || out_size == 0) {
         return 0;
     }
+    if (digits == NULL) {
+        out[0] = '\0';
+        return 0;
+    }
+    n = strlen(digits);
     for (size_t i = 0; i + 1 < n + 1 && i < n; i += 2) {
         char a = digits[i];
         char b = (i + 1 < n) ? digits[i + 1] : 'F';

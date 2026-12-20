@@ -91,10 +91,11 @@ int ril_data_setup_call(struct ril_data *d, const struct ril_data_setup *setup, 
 int ril_data_deactivate_call(struct ril_data *d, int cid, RIL_Token t);
 /**
  * Build the RIL v11 response for SETUP_DATA_CALL / DATA_CALL_LIST into
- * @p buf: an array of RIL_Data_Call_Response_v11 plus one zeroed sentinel,
- * with every string stored inline after the structs. Returns the byte length
- * (always >= sizeof(one struct) for the sentinel), or 0 if @p buf is too
- * small. Safe to call with @p n == 0.
+ * @p buf: an array of @p n RIL_Data_Call_Response_v11 structs, with strings
+ * packed in the tail of @p buf after the array. Returns
+ * `n * sizeof(RIL_Data_Call_Response_v11)` (exact struct array byte length
+ * required by libril's dataCallListLenOk), or 0 when no calls exist or @p buf
+ * is too small.
  */
 size_t ril_data_build_response(struct ril_data *d, uint8_t *buf, size_t buf_size);
 

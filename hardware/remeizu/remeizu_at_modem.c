@@ -155,6 +155,10 @@ struct rm_modem {
 
     /* ready-state housekeeping */
     long long last_refresh_ms;
+
+    /* re-entrancy guard: never free m->engine while inside remeizu_at_feed() */
+    int in_feed;
+    int restart_pending;
 };
 
 /* Re-read registration/operator/signal once the session is ready. */
@@ -413,6 +417,12 @@ void rm_modem_restart_session(struct rm_modem *m)
     if (m == NULL) {
         return;
     }
+    if (m->in_feed > 0) {
+        /* Defer teardown until remeizu_at_feed() unwinds to avoid engine UAF. */
+        m->restart_pending = 1;
+        return;
+    }
+    m->restart_pending = 0;
     /* Drop the channel and start over; the poll loop reopens it. */
     rm_close_engine(m);
     rm_set_session(m, RM_SESSION_CLOSED);
@@ -777,7 +787,12 @@ void rm_modem_feed(struct rm_modem *m, const uint8_t *data, size_t len)
     if (m == NULL || m->engine == NULL) {
         return;
     }
+    m->in_feed++;
     (void)remeizu_at_feed(m->engine, data, len);
+    m->in_feed--;
+    if (m->in_feed == 0 && m->restart_pending) {
+        rm_modem_restart_session(m);
+    }
 }
 
 int rm_modem_poll(struct rm_modem *m)
