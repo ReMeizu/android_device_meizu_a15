@@ -110,9 +110,15 @@ typedef struct {
     int16_t used_prns[REMEIZU_NMEA_MAX_USED_PRNS];
     size_t  num_used_prns;
 
+    /* GSV multi-sentence sequence state */
+    int  sv_pending_total;
+    int  sv_expected_msg;
+    char sv_pending_talker[2];
+
     /* Incremental line assembly buffer */
     char   line_buf[REMEIZU_NMEA_MAX_LINE];
     size_t line_len;
+    bool   line_overflow;
 } remeizu_nmea_parser_t;
 
 void remeizu_nmea_init(remeizu_nmea_parser_t *p);
@@ -127,6 +133,9 @@ unsigned int remeizu_nmea_parse_sentence(remeizu_nmea_parser_t *p,
 #ifdef REMEIZU_NMEA_PARSER_IMPL
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -141,6 +150,59 @@ static int nmea_hex_digit(char c) {
         return 10 + (c - 'a');
     }
     return -1;
+}
+
+static bool nmea_parse_int_strict(const char *s, int *out) {
+    if (!s || !s[0] || !out || isspace((unsigned char)s[0])) {
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (!end || end == s || *end != '\0' || errno == ERANGE || v < INT_MIN || v > INT_MAX) {
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
+static bool nmea_parse_double_strict(const char *s, double *out) {
+    if (!s || !s[0] || !out || isspace((unsigned char)s[0])) {
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (!end || end == s || *end != '\0' || errno == ERANGE || !isfinite(v)) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool nmea_parse_float_strict(const char *s, float *out) {
+    double v = 0.0;
+    if (!nmea_parse_double_strict(s, &v)) {
+        return false;
+    }
+    float f = (float)v;
+    if (!isfinite(f)) {
+        return false;
+    }
+    *out = f;
+    return true;
+}
+
+static int nmea_days_in_month(int year, int month) {
+    static const int days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) {
+        return 0;
+    }
+    int d = days[month - 1];
+    if (month == 2 && (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))) {
+        d = 29;
+    }
+    return d;
 }
 
 void remeizu_nmea_init(remeizu_nmea_parser_t *p) {
@@ -167,11 +229,15 @@ bool remeizu_nmea_verify_checksum(const char *sentence, size_t len) {
     const char *star = NULL;
     uint8_t calc = 0U;
     for (size_t i = 1U; i < len; i++) {
-        if (sentence[i] == '*') {
+        char c = sentence[i];
+        if (c == '\0' || c == '$') {
+            return false;
+        }
+        if (c == '*') {
             star = &sentence[i];
             break;
         }
-        calc ^= (uint8_t)sentence[i];
+        calc ^= (uint8_t)c;
     }
 
     if (!star) {
@@ -180,7 +246,7 @@ bool remeizu_nmea_verify_checksum(const char *sentence, size_t len) {
     }
 
     size_t star_idx = (size_t)(star - sentence);
-    if (star_idx + 3U != len) {
+    if (star_idx < 2U || star_idx + 3U != len) {
         return false;
     }
 
@@ -199,15 +265,29 @@ bool remeizu_nmea_parse_coord(const char *field, char hemi, double *out_deg) {
         return false;
     }
 
-    const char *dot = strchr(field, '.');
-    size_t int_len = dot ? (size_t)(dot - field) : strlen(field);
+    size_t int_len = 0U;
+    bool seen_dot = false;
+    for (const char *p = field; *p != '\0'; p++) {
+        if (*p == '.') {
+            if (seen_dot) {
+                return false;
+            }
+            seen_dot = true;
+            continue;
+        }
+        if (!isdigit((unsigned char)*p)) {
+            return false;
+        }
+        if (!seen_dot) {
+            int_len++;
+        }
+    }
     if (int_len < 3U || int_len > 5U) {
         return false;
     }
 
-    char *endptr = NULL;
-    double raw = strtod(field, &endptr);
-    if (!endptr || endptr == field || *endptr != '\0' || raw < 0.0) {
+    double raw = 0.0;
+    if (!nmea_parse_double_strict(field, &raw) || raw < 0.0 || raw >= 18100.0) {
         return false;
     }
 
@@ -256,7 +336,8 @@ bool remeizu_nmea_parse_coord(const char *field, char hemi, double *out_deg) {
 /* Howard Hinnant's civil-to-days algorithm (UTC, zero timezone dependence) */
 int64_t remeizu_nmea_utc_to_ms(int year, int month, int day,
                                int hour, int min, int sec, int msec) {
-    if (year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 ||
+    int max_day = nmea_days_in_month(year, month);
+    if (year < 1970 || max_day == 0 || day < 1 || day > max_day ||
         hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 60 ||
         msec < 0 || msec > 999) {
         return 0;
@@ -343,14 +424,19 @@ static bool nmea_parse_utc_time(const char *field, int *hour, int *min, int *sec
     *sec  = (field[4] - '0') * 10 + (field[5] - '0');
     *msec = 0;
 
-    if (field[6] == '.') {
+    if (field[6] != '\0') {
+        if (field[6] != '.') {
+            return false;
+        }
         int mult = 100;
-        for (size_t i = 7U; field[i] != '\0' && mult > 0; i++) {
+        for (size_t i = 7U; field[i] != '\0'; i++) {
             if (!isdigit((unsigned char)field[i])) {
-                break;
+                return false;
             }
-            *msec += (field[i] - '0') * mult;
-            mult /= 10;
+            if (mult > 0) {
+                *msec += (field[i] - '0') * mult;
+                mult /= 10;
+            }
         }
     }
     return (*hour <= 23 && *min <= 59 && *sec <= 60);
@@ -369,7 +455,8 @@ static bool nmea_parse_utc_date(const char *field, int *year, int *month, int *d
     *month = (field[2] - '0') * 10 + (field[3] - '0');
     int yy = (field[4] - '0') * 10 + (field[5] - '0');
     *year  = (yy >= 80) ? (1900 + yy) : (2000 + yy);
-    return (*day >= 1 && *day <= 31 && *month >= 1 && *month <= 12);
+    int max_day = nmea_days_in_month(*year, *month);
+    return (max_day > 0 && *day >= 1 && *day <= max_day);
 }
 
 static bool nmea_is_prn_used(const remeizu_nmea_parser_t *p, int16_t svid) {
@@ -387,9 +474,21 @@ static unsigned int nmea_handle_gga(remeizu_nmea_parser_t *p, char **fields, siz
         return REMEIZU_NMEA_PARSED_INVALID;
     }
 
-    int quality = (fields[6][0] != '\0') ? atoi(fields[6]) : 0;
-    if (quality <= 0) {
+    int quality = 0;
+    if (fields[6][0] != '\0') {
+        if (!nmea_parse_int_strict(fields[6], &quality) || quality < 0) {
+            return REMEIZU_NMEA_PARSED_INVALID;
+        }
+    }
+    if (quality == 0) {
+        p->location.flags = 0U;
+        p->location.timestamp = 0;
         return REMEIZU_NMEA_PARSED_NONE;
+    }
+
+    if (fields[3][0] == '\0' || fields[3][1] != '\0' ||
+        fields[5][0] == '\0' || fields[5][1] != '\0') {
+        return REMEIZU_NMEA_PARSED_INVALID;
     }
 
     double lat = 0.0;
@@ -405,16 +504,19 @@ static unsigned int nmea_handle_gga(remeizu_nmea_parser_t *p, char **fields, siz
     p->location.flags |= GPS_LOCATION_HAS_LAT_LONG;
 
     if (fields[8][0] != '\0') {
-        float hdop = strtof(fields[8], NULL);
-        if (hdop > 0.0f) {
+        float hdop = 0.0f;
+        if (nmea_parse_float_strict(fields[8], &hdop) && hdop > 0.0f) {
             p->location.accuracy = hdop * REMEIZU_HDOP_TO_ACCURACY_M;
             p->location.flags |= GPS_LOCATION_HAS_HORIZONTAL_ACCURACY;
         }
     }
 
     if (fields[9][0] != '\0') {
-        p->location.altitude = strtod(fields[9], NULL);
-        p->location.flags |= GPS_LOCATION_HAS_ALTITUDE;
+        double alt = 0.0;
+        if (nmea_parse_double_strict(fields[9], &alt)) {
+            p->location.altitude = alt;
+            p->location.flags |= GPS_LOCATION_HAS_ALTITUDE;
+        }
     }
 
     int hh = 0, mm = 0, ss = 0, ms = 0;
@@ -432,8 +534,18 @@ static unsigned int nmea_handle_rmc(remeizu_nmea_parser_t *p, char **fields, siz
         return REMEIZU_NMEA_PARSED_INVALID;
     }
 
-    if (fields[2][0] != 'A') {
+    if (fields[2][0] == 'V' && fields[2][1] == '\0') {
+        p->location.flags = 0U;
+        p->location.timestamp = 0;
         return REMEIZU_NMEA_PARSED_NONE;
+    }
+    if (fields[2][0] != 'A' || fields[2][1] != '\0') {
+        return REMEIZU_NMEA_PARSED_INVALID;
+    }
+
+    if (fields[4][0] == '\0' || fields[4][1] != '\0' ||
+        fields[6][0] == '\0' || fields[6][1] != '\0') {
+        return REMEIZU_NMEA_PARSED_INVALID;
     }
 
     double lat = 0.0;
@@ -449,16 +561,16 @@ static unsigned int nmea_handle_rmc(remeizu_nmea_parser_t *p, char **fields, siz
     p->location.flags |= GPS_LOCATION_HAS_LAT_LONG;
 
     if (fields[7][0] != '\0') {
-        float knots = strtof(fields[7], NULL);
-        if (knots >= 0.0f) {
+        float knots = 0.0f;
+        if (nmea_parse_float_strict(fields[7], &knots) && knots >= 0.0f) {
             p->location.speed = knots * REMEIZU_KNOTS_TO_MPS;
             p->location.flags |= GPS_LOCATION_HAS_SPEED;
         }
     }
 
     if (fields[8][0] != '\0') {
-        float bearing = strtof(fields[8], NULL);
-        if (bearing >= 0.0f && bearing <= 360.0f) {
+        float bearing = 0.0f;
+        if (nmea_parse_float_strict(fields[8], &bearing) && bearing >= 0.0f && bearing <= 360.0f) {
             p->location.bearing = bearing;
             p->location.flags |= GPS_LOCATION_HAS_BEARING;
         }
@@ -489,16 +601,16 @@ static unsigned int nmea_handle_gsa(remeizu_nmea_parser_t *p, char **fields, siz
     p->num_used_prns = 0U;
     for (size_t i = 3U; i < 15U && p->num_used_prns < REMEIZU_NMEA_MAX_USED_PRNS; i++) {
         if (fields[i][0] != '\0') {
-            int prn = atoi(fields[i]);
-            if (prn > 0) {
+            int prn = 0;
+            if (nmea_parse_int_strict(fields[i], &prn) && prn > 0 && prn <= 999) {
                 p->used_prns[p->num_used_prns++] = (int16_t)prn;
             }
         }
     }
 
     if (fields[16][0] != '\0') {
-        float hdop = strtof(fields[16], NULL);
-        if (hdop > 0.0f) {
+        float hdop = 0.0f;
+        if (nmea_parse_float_strict(fields[16], &hdop) && hdop > 0.0f) {
             p->location.accuracy = hdop * REMEIZU_HDOP_TO_ACCURACY_M;
             p->location.flags |= GPS_LOCATION_HAS_HORIZONTAL_ACCURACY;
         }
@@ -513,15 +625,31 @@ static unsigned int nmea_handle_gsv(remeizu_nmea_parser_t *p, const char *talker
         return REMEIZU_NMEA_PARSED_INVALID;
     }
 
-    int total_msgs = atoi(fields[1]);
-    int msg_num    = atoi(fields[2]);
-    if (total_msgs <= 0 || msg_num <= 0 || msg_num > total_msgs) {
+    int total_msgs = 0;
+    int msg_num = 0;
+    if (!nmea_parse_int_strict(fields[1], &total_msgs) ||
+        !nmea_parse_int_strict(fields[2], &msg_num) ||
+        total_msgs <= 0 || total_msgs > 16 || msg_num <= 0 || msg_num > total_msgs) {
         return REMEIZU_NMEA_PARSED_INVALID;
     }
 
     if (msg_num == 1) {
         memset(&p->sv_pending, 0, sizeof(p->sv_pending));
         p->sv_pending.size = sizeof(GnssSvStatus);
+        p->sv_pending_total = total_msgs;
+        p->sv_expected_msg = 2;
+        p->sv_pending_talker[0] = talker[0];
+        p->sv_pending_talker[1] = talker[1];
+    } else {
+        if (p->sv_expected_msg != msg_num ||
+            p->sv_pending_total != total_msgs ||
+            p->sv_pending_talker[0] != talker[0] ||
+            p->sv_pending_talker[1] != talker[1]) {
+            p->sv_expected_msg = 0;
+            p->sv_pending_total = 0;
+            return REMEIZU_NMEA_PARSED_INVALID;
+        }
+        p->sv_expected_msg = msg_num + 1;
     }
 
     for (size_t idx = 4U; idx + 3U < nfields; idx += 4U) {
@@ -532,8 +660,8 @@ static unsigned int nmea_handle_gsv(remeizu_nmea_parser_t *p, const char *talker
             break;
         }
 
-        int svid_raw = atoi(fields[idx]);
-        if (svid_raw <= 0) {
+        int svid_raw = 0;
+        if (!nmea_parse_int_strict(fields[idx], &svid_raw) || svid_raw <= 0 || svid_raw > 999) {
             continue;
         }
 
@@ -549,11 +677,19 @@ static unsigned int nmea_handle_gsv(remeizu_nmea_parser_t *p, const char *talker
             sv->svid = (int16_t)svid_raw;
         }
 
-        sv->elevation = (fields[idx + 1U][0] != '\0') ? strtof(fields[idx + 1U], NULL) : 0.0f;
-        sv->azimuth   = (fields[idx + 2U][0] != '\0') ? strtof(fields[idx + 2U], NULL) : 0.0f;
-        sv->c_n0_dbhz = (fields[idx + 3U][0] != '\0') ? strtof(fields[idx + 3U], NULL) : 0.0f;
-        sv->flags     = GNSS_SV_FLAGS_NONE;
-        if (nmea_is_prn_used(p, (int16_t)svid_raw) || nmea_is_prn_used(p, sv->svid)) {
+        float fval = 0.0f;
+        if (fields[idx + 1U][0] != '\0' && nmea_parse_float_strict(fields[idx + 1U], &fval)) {
+            sv->elevation = fval;
+        }
+        if (fields[idx + 2U][0] != '\0' && nmea_parse_float_strict(fields[idx + 2U], &fval)) {
+            sv->azimuth = fval;
+        }
+        if (fields[idx + 3U][0] != '\0' && nmea_parse_float_strict(fields[idx + 3U], &fval) &&
+            fval >= 0.0f) {
+            sv->c_n0_dbhz = fval;
+        }
+        sv->flags = GNSS_SV_FLAGS_NONE;
+        if (nmea_is_prn_used(p, (int16_t)svid_raw)) {
             sv->flags |= GNSS_SV_FLAGS_USED_IN_FIX;
         }
     }
@@ -561,6 +697,8 @@ static unsigned int nmea_handle_gsv(remeizu_nmea_parser_t *p, const char *talker
     if (msg_num == total_msgs) {
         p->sv_status = p->sv_pending;
         p->sv_status.size = sizeof(GnssSvStatus);
+        p->sv_expected_msg = 0;
+        p->sv_pending_total = 0;
         return REMEIZU_NMEA_PARSED_SV_STATUS;
     }
 

@@ -84,9 +84,37 @@ bool remeizu_iio_parse_mount_matrix(const char *str, remeizu_mount_matrix_t *out
 #ifdef REMEIZU_IIO_MATH_IMPL
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool remeizu_iio_parse_u32_span(const char **cursor, unsigned int *out) {
+    const char *p = *cursor;
+    if (!p || !isdigit((unsigned char)*p)) {
+        return false;
+    }
+    unsigned long val = 0UL;
+    while (isdigit((unsigned char)*p)) {
+        unsigned int d = (unsigned int)(*p - '0');
+        if (val > (UINT_MAX - d) / 10UL) {
+            return false;
+        }
+        val = val * 10UL + d;
+        p++;
+    }
+    *out = (unsigned int)val;
+    *cursor = p;
+    return true;
+}
+
+static bool remeizu_iio_has_suffix(const char *str, const char *suffix) {
+    size_t slen = strlen(str);
+    size_t flen = strlen(suffix);
+    return slen >= flen && strcmp(str + (slen - flen), suffix) == 0;
+}
 
 double remeizu_iio_scale_sample(double raw, double offset, double scale) {
     return (raw + offset) * scale;
@@ -138,7 +166,7 @@ void remeizu_iio_convert_magn_gauss(const double raw[3], const double offset[3],
 
 float remeizu_iio_convert_light(double raw, double offset, double scale, bool is_processed) {
     double lux = is_processed ? raw : remeizu_iio_scale_sample(raw, offset, scale);
-    if (lux < 0.0) {
+    if (!isfinite(lux) || lux < 0.0) {
         lux = 0.0;
     }
     return (float)lux;
@@ -148,9 +176,12 @@ float remeizu_iio_convert_proximity(double raw, double offset, double scale,
                                     double near_threshold, bool high_means_near,
                                     bool is_meters) {
     double val = remeizu_iio_scale_sample(raw, offset, scale);
+    if (!isfinite(val)) {
+        return REMEIZU_PROX_FAR_CM;
+    }
     if (is_meters) {
         double cm = val * 100.0;
-        if (cm < 0.0) {
+        if (!isfinite(cm) || cm < 0.0) {
             cm = 0.0;
         }
         return (float)cm;
@@ -165,43 +196,68 @@ bool remeizu_iio_parse_type_spec(const char *spec_str, remeizu_iio_type_spec_t *
     }
     memset(out, 0, sizeof(*out));
 
-    char endian[3] = {0};
-    char sign_ch = '\0';
+    const char *p = spec_str;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+
+    bool is_big_endian = false;
+    if (p[0] == 'l' && p[1] == 'e' && p[2] == ':') {
+        is_big_endian = false;
+    } else if (p[0] == 'b' && p[1] == 'e' && p[2] == ':') {
+        is_big_endian = true;
+    } else {
+        return false;
+    }
+    p += 3;
+
+    bool is_signed = false;
+    if (*p == 's') {
+        is_signed = true;
+    } else if (*p == 'u') {
+        is_signed = false;
+    } else {
+        return false;
+    }
+    p++;
+
     unsigned int realbits = 0U;
     unsigned int storagebits = 0U;
     unsigned int shift = 0U;
 
-    int matched = sscanf(spec_str, "%2[a-z]:%c%u/%u>>%u",
-                         endian, &sign_ch, &realbits, &storagebits, &shift);
-    if (matched < 4) {
+    if (!remeizu_iio_parse_u32_span(&p, &realbits) || *p != '/') {
+        return false;
+    }
+    p++;
+    if (!remeizu_iio_parse_u32_span(&p, &storagebits)) {
         return false;
     }
 
-    if (strcmp(endian, "le") == 0) {
-        out->is_big_endian = false;
-    } else if (strcmp(endian, "be") == 0) {
-        out->is_big_endian = true;
-    } else {
-        return false;
+    if (p[0] == '>' && p[1] == '>') {
+        p += 2;
+        if (!remeizu_iio_parse_u32_span(&p, &shift)) {
+            return false;
+        }
     }
 
-    if (sign_ch == 's') {
-        out->is_signed = true;
-    } else if (sign_ch == 'u') {
-        out->is_signed = false;
-    } else {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    if (*p != '\0') {
         return false;
     }
 
     if (realbits == 0U || realbits > 64U ||
         (storagebits != 8U && storagebits != 16U && storagebits != 32U && storagebits != 64U) ||
-        realbits + shift > storagebits) {
+        shift > storagebits || realbits > storagebits - shift) {
         return false;
     }
 
+    out->is_big_endian = is_big_endian;
+    out->is_signed = is_signed;
     out->realbits = (uint8_t)realbits;
     out->storagebits = (uint8_t)storagebits;
-    out->shift = (matched >= 5) ? (uint8_t)shift : 0U;
+    out->shift = (uint8_t)shift;
     return true;
 }
 
@@ -211,8 +267,17 @@ bool remeizu_iio_decode_scan_sample(const uint8_t *buf, size_t buf_len,
     if (!buf || !spec || !out_val) {
         return false;
     }
+    if (spec->storagebits != 8U && spec->storagebits != 16U &&
+        spec->storagebits != 32U && spec->storagebits != 64U) {
+        return false;
+    }
+    if (spec->realbits == 0U || spec->realbits > 64U ||
+        spec->shift > spec->storagebits ||
+        spec->realbits > (uint8_t)(spec->storagebits - spec->shift)) {
+        return false;
+    }
     size_t nbytes = (size_t)spec->storagebits / 8U;
-    if (nbytes == 0U || nbytes > 8U || buf_len < nbytes || spec->realbits == 0U) {
+    if (buf_len < nbytes) {
         return false;
     }
 
@@ -248,24 +313,23 @@ unsigned int remeizu_iio_classify_filename(const char *filename) {
     if (!filename) {
         return 0U;
     }
-    if (strncmp(filename, "in_accel_", 9) == 0 &&
-        (strstr(filename, "_raw") || strstr(filename, "_input"))) {
+    if (!remeizu_iio_has_suffix(filename, "_raw") &&
+        !remeizu_iio_has_suffix(filename, "_input")) {
+        return 0U;
+    }
+    if (strncmp(filename, "in_accel_", 9) == 0) {
         return REMEIZU_IIO_CAP_ACCEL;
     }
-    if (strncmp(filename, "in_anglvel_", 11) == 0 &&
-        (strstr(filename, "_raw") || strstr(filename, "_input"))) {
+    if (strncmp(filename, "in_anglvel_", 11) == 0) {
         return REMEIZU_IIO_CAP_GYRO;
     }
-    if (strncmp(filename, "in_magn_", 8) == 0 &&
-        (strstr(filename, "_raw") || strstr(filename, "_input"))) {
+    if (strncmp(filename, "in_magn_", 8) == 0) {
         return REMEIZU_IIO_CAP_MAGN;
     }
-    if (strncmp(filename, "in_illuminance", 14) == 0 &&
-        (strstr(filename, "_raw") || strstr(filename, "_input"))) {
+    if (strncmp(filename, "in_illuminance", 14) == 0) {
         return REMEIZU_IIO_CAP_LIGHT;
     }
-    if (strncmp(filename, "in_proximity", 12) == 0 &&
-        (strstr(filename, "_raw") || strstr(filename, "_input"))) {
+    if (strncmp(filename, "in_proximity", 12) == 0) {
         return REMEIZU_IIO_CAP_PROX;
     }
     return 0U;
@@ -277,12 +341,18 @@ bool remeizu_iio_parse_mount_matrix(const char *str, remeizu_mount_matrix_t *out
     }
     /* Linux IIO mount_matrix format: "1, 0, 0; 0, 1, 0; 0, 0, 1" */
     float vals[9];
-    int count = sscanf(str, " %f , %f , %f ; %f , %f , %f ; %f , %f , %f",
+    int consumed = 0;
+    int count = sscanf(str, " %f , %f , %f ; %f , %f , %f ; %f , %f , %f %n",
                        &vals[0], &vals[1], &vals[2],
                        &vals[3], &vals[4], &vals[5],
-                       &vals[6], &vals[7], &vals[8]);
-    if (count != 9) {
+                       &vals[6], &vals[7], &vals[8], &consumed);
+    if (count != 9 || consumed <= 0 || str[consumed] != '\0') {
         return false;
+    }
+    for (int i = 0; i < 9; i++) {
+        if (!isfinite(vals[i])) {
+            return false;
+        }
     }
     for (int i = 0; i < 9; i++) {
         out->m[i] = vals[i];
