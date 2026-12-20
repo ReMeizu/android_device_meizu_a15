@@ -2,9 +2,19 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!--
     Base VINTF device manifest for ReMeizu Android 15 (target-level 8 / shipping API 34).
-    AIDL HAL declarations for selected AOSP/APEX services (composer, allocator, health,
-    lights, power, thermal, usb, vibrator, gatekeeper, keymint, wpa_supplicant, hostapd)
-    are supplied via their own vintf_fragments to avoid duplicate or fabricated entries.
+
+    Intentional 0 direct <hal> entries:
+    1. All 12 active Binder/AIDL HAL services in common/device-common.mk
+       (allocator-service.minigbm, composer.hwc3-service.drm, health-service.example,
+       lights-service.example, power-service.example, com.android.hardware.thermal,
+       usb-service.example, vibrator-service.example, com.android.hardware.gatekeeper.nonsecure,
+       keymint-service.nonsecure, wpa_supplicant, hostapd) supply their own AOSP/APEX
+       vintf_fragments; re-declaring them here would cause duplicate-HAL assemble_vintf errors.
+    2. All 10 local modules in hardware/remeizu/Android.bp are either non-Binder init daemons
+       (remeizu_connsys_init, remeizu_ccci_fsd) or legacy libhardware/RIL_Init shared libraries
+       (*.remeizu_open.so, libremeizu_at_ril.so) that do not register Binder/HIDL/AIDL services
+       directly. Do not advertise unbacked <hal> interfaces here until a real AIDL/HIDL host
+       service is wired in PRODUCT_PACKAGES.
 -->
 <manifest version="1.0" type="device" target-level="8">
 </manifest>

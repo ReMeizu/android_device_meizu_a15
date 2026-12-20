@@ -42,11 +42,16 @@ Run from the root of this repository with Python 3, GNU Make and `fdtget`
 python3 tools/families.py
 python3 tools/families.py --family mt6755
 python3 -B tools/test_families.py
+python3 -B tools/test_images.py
+python3 -B tools/test_a15_services.py
 ```
 
 The [checker](tools/families.py) evaluates local Make settings, verifies
 the lunch choices and compares the embedded DTB's board and SoC with the
 selected product. It also checks the MX6 alias `meizu,mx6` for `m95`.
+The [service verifier](tools/test_a15_services.py) checks `init.remeizu.rc`,
+`ueventd.remeizu.rc`, `hardware/remeizu/Android.bp`, Treble API 34 SELinux
+contexts/properties, audio policy XML, and VINTF manifest well-formedness.
 
 To inspect the shared kernel payloads, use a **new output directory**:
 
@@ -54,21 +59,37 @@ To inspect the shared kernel payloads, use a **new output directory**:
 python3 tools/families.py --split ../meizu-parts
 ```
 
-The ten [prebuilt images](prebuilt-kernel/) contain three distinct compressed
-Linux kernels and ten DTBs. The checker writes each kernel once, saves each
-DTB alongside `boards.json` and verifies that reassembly reproduces the
-original image SHA-256. The split files are for inspection. Keep using the
-board-specific image for a build.
+The ten [prebuilt images](prebuilt-kernel/) contain **two distinct compressed
+Linux kernels** (`6.18.54-remeizu-r3`) and ten board-specific DTBs:
+
+- **`compact`** (`6.18.54-remeizu-r3`, `f759eb2c4b5f`, 8.92 MiB): `m5c`,
+  `m3s`, `m6`, `m6t`, `u10`, `m2note`, `m5s`, `m95` (8 boards).
+- **`slim16`** (`6.18.54-remeizu-r3-slim16`, `249b7a40c051`, 7.65 MiB, with
+  `CONFIG_IKCONFIG=y` and `CONFIG_MEDIATEK_WATCHDOG=y` preserved under the
+  stock 16 MiB `recovery` partition limit): `m681`, `l681` (2 boards).
+
+The checker writes each kernel once, saves each DTB alongside `boards.json`
+and verifies that reassembly reproduces the original image SHA-256. The split
+files are for inspection. Keep using the board-specific image for a build.
 
 Each board has its own lunch target. There is no universal installation ZIP.
 
-The MT6750 profiles use Linux `6.18.54-remeizu-mt6750-r2` with per-board
-eMMC settings. M3s and U10 include USB 2.0 peripheral wiring and can
-register the framebuffer left by LK on two known panels. Registration
-requires the complete scanout area to be outside Linux RAM. This only
-covers early display output. Hardware validation and a native display
-driver are still needed. The test connectivity modules stay unloaded
-while the MCU and AXI register windows overlap.
+All ten profiles ship the unified `6.18.54-remeizu-r3` kernel stack with:
+
+- eMMC MSDC0 `default` and `state_uhs` pinctrl states across all four SoC
+  families (`MT6735/37M`, `MT6753`, `MT6750/MT6755`, `MT6797`);
+- USB 2.0 peripheral wiring (`SSUSB`/`MTU3`/`MUSB`) with clock gates and
+  `vusb33` supply;
+- LK `atag,videolfb` → `simpledrm` handoff on all five boards without a native
+  DSI panel driver (`m3s`, `u10`, `l681`, `m2note`, `m5s`) when the scanout
+  window lies outside Linux RAM (early display only; native DSI and hardware
+  validation remain open);
+- 4-SoC CONNSYS bring-up fixes (SPM `CONN` power domains on MT6735/MT6755/MT6797,
+  TOPRGU `mtk_wdt` reset controller `#reset-cells = <1>`, non-overlapping
+  `mcu`/`btif`/`dma` register windows, and stock BTIF/DMA/BGF/WDT IRQs).
+  Loadable connectivity `.ko` modules (`connsys.ko`, `cfg80211.ko`, `rfkill.ko`)
+  and `/vendor/firmware` blobs remain external, and hardware boot validation on
+  all ten boards is still open (`hardware_tested: false`).
 
 The boot-device test resolves the eMMC controller and both pinmux states
 in each DTB. For the shared audio HAL, run the offline PCM regression

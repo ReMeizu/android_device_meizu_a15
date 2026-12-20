@@ -86,14 +86,48 @@ def parse_type_declarations(sepolicy_dir):
 def parse_android_bp_modules(path):
     text = path.read_text()
     modules = {}
+    duplicates = []
     for m in re.finditer(r"(cc_binary|cc_library_shared)\s*\{([^}]*)\}", text, re.S):
         kind, body = m.group(1), m.group(2)
         name_m = re.search(r'name:\s*"([^"]+)"', body)
         if not name_m:
             continue
+        name = name_m.group(1)
+        if name in modules:
+            duplicates.append(name)
         srcs = re.findall(r'"([^"]+\.c)"', body)
-        modules[name_m.group(1)] = {"kind": kind, "srcs": srcs}
+        vintf_m = re.search(r"vintf_fragments:\s*\[([^\]]*)\]", body, re.S)
+        vintf_frags = re.findall(r'"([^"]+)"', vintf_m.group(1)) if vintf_m else []
+        modules[name] = {"kind": kind, "srcs": srcs, "vintf_fragments": vintf_frags}
+    if duplicates:
+        raise AssertionError(f"Duplicate Android.bp module names: {duplicates}")
     return modules
+
+
+def collect_vintf_hal_keys(xml_path):
+    """Parse a VINTF manifest/fragment XML and return list of (format, name, fqname_or_iface) keys."""
+    root = ET.parse(xml_path).getroot()
+    if root.tag != "manifest":
+        raise AssertionError(f"{xml_path}: expected <manifest> root, got <{root.tag}>")
+    keys = []
+    for hal in root.findall("./hal"):
+        fmt = hal.attrib.get("format", "hidl")
+        name = (hal.findtext("./name") or "").strip()
+        if not name:
+            raise AssertionError(f"{xml_path}: <hal> missing <name>")
+        fqnames = [el.text.strip() for el in hal.findall("./fqname") if el.text and el.text.strip()]
+        ifaces = []
+        for iface in hal.findall("./interface"):
+            iname = (iface.findtext("./name") or "").strip()
+            instances = [el.text.strip() for el in iface.findall("./instance") if el.text and el.text.strip()]
+            for inst in instances or ["default"]:
+                ifaces.append(f"{iname}/{inst}")
+        for entry in fqnames + ifaces:
+            keys.append((fmt, name, entry))
+        if not fqnames and not ifaces:
+            version = (hal.findtext("./version") or "").strip()
+            keys.append((fmt, name, version))
+    return keys
 
 
 def parse_init_rc(path):
@@ -478,6 +512,68 @@ class A15ServiceWiringTests(unittest.TestCase):
             self.assertIn(route.attrib["sink"], all_ports)
             for src in route.attrib["sources"].split(","):
                 self.assertIn(src.strip(), all_ports)
+
+    def test_vintf_zero_duplicates_and_no_fabricated_hals(self):
+        # Collect every VINTF manifest & vintf_fragment declared in the tree
+        vintf_files = [COMMON / "vintf/manifest.xml"]
+        for mod_name, info in self.bp_modules.items():
+            for frag in info["vintf_fragments"]:
+                frag_path = HAL_DIR / frag
+                self.assertTrue(
+                    frag_path.is_file(),
+                    f"{mod_name}: missing vintf_fragment file {frag}",
+                )
+                vintf_files.append(frag_path)
+
+        # Ensure every XML under hardware/ is also well-formed
+        for xml_path in sorted(HAL_DIR.rglob("*.xml")):
+            ET.parse(xml_path)
+            if xml_path not in vintf_files:
+                vintf_files.append(xml_path)
+
+        # Verify zero duplicate (format, name, fqname/interface) HAL declarations
+        seen = {}
+        for vfile in vintf_files:
+            for key in collect_vintf_hal_keys(vfile):
+                self.assertNotIn(
+                    key,
+                    seen,
+                    f"Duplicate VINTF HAL declaration {key} in {vfile} (already in {seen.get(key)})",
+                )
+                seen[key] = vfile
+
+        # Verify AOSP/APEX Binder HALs supplied via PRODUCT_PACKAGES are not duplicated here
+        aosp_supplied_hals = {
+            "android.hardware.graphics.allocator",
+            "android.hardware.graphics.composer3",
+            "android.hardware.health",
+            "android.hardware.light",
+            "android.hardware.power",
+            "android.hardware.thermal",
+            "android.hardware.usb",
+            "android.hardware.vibrator",
+            "android.hardware.gatekeeper",
+            "android.hardware.security.keymint",
+            "android.hardware.wifi.supplicant",
+            "android.hardware.wifi.hostapd",
+        }
+        for fmt, name, _ in seen:
+            self.assertNotIn(
+                name,
+                aosp_supplied_hals,
+                f"VINTF HAL {fmt}:{name} duplicates an AOSP/APEX package vintf_fragment",
+            )
+
+        # Verify hardware/remeizu/ modules are all init daemons or libhardware/RIL .so plugins
+        # (none registers a Binder/HIDL/AIDL service directly)
+        self.assertEqual(len(self.bp_modules), 10)
+        for mod_name, info in self.bp_modules.items():
+            if info["kind"] == "cc_library_shared":
+                self.assertEqual(
+                    info["vintf_fragments"],
+                    [],
+                    f"{mod_name}: shared libhardware/RIL plugin must not attach vintf_fragments",
+                )
 
 
 if __name__ == "__main__":
