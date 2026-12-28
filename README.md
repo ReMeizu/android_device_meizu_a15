@@ -12,6 +12,21 @@ offset and kernel with an appended device tree (DTB).
 > test hardware without personal data. Boot and peripherals require
 > separate validation on every board.
 
+## Compare boards offline
+
+Run the following command from this checkout with Python 3, GNU Make
+and `fdtget`. Open the resulting file in a browser to compare two
+products, inspect partition budgets and copy a chipset check command.
+
+```sh
+python3 -B tools/families.py --html devices.html
+```
+
+The [catalog](common/boards.mk) and the kernel images in this checkout
+supply the data. Use `--lang ru` for Russian or add `--soc mt6750` to
+limit the page to one chip. Choose a new filename when generating a
+second copy. Matching kernel hashes do not make device trees interchangeable.
+
 ## Select by chipset
 
 The `mt6755` Android boot platform covers both MT6750 and MT6755 phones.

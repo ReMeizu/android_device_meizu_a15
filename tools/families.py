@@ -89,15 +89,20 @@ def evaluate(root, board):
         return dict(line.split("=", 1) for line in result.stdout.splitlines())
 
 
-def split_image(data):
+def unpack_image(data):
     stream = zlib.decompressobj(31)
-    stream.decompress(data, 128 * 1024 * 1024)
+    raw = stream.decompress(data, 128 * 1024 * 1024)
     if not stream.eof:
         raise ValueError("truncated or oversized kernel")
     dtb = stream.unused_data
     if len(dtb) < 40 or struct.unpack_from(">II", dtb) != (0xd00dfeed, len(dtb)):
         raise ValueError("expected a single appended DTB")
-    return data[:-len(dtb)], dtb
+    return raw, data[:-len(dtb)], dtb
+
+
+def split_image(data):
+    _, core, dtb = unpack_image(data)
+    return core, dtb
 
 
 def hardware_profile(board, *, draft=None):
@@ -171,10 +176,13 @@ def check_board(root, board, *, draft=None):
         raise ValueError(f"{board}: unexpected lunch choices")
 
     image = (root / kernel).read_bytes()
-    core, dtb = split_image(image)
+    raw, core, dtb = unpack_image(image)
+    versions = set(re.findall(rb"Linux version ([A-Za-z0-9._+-]{1,128})(?=[\s\0])", raw))
+    release = versions.pop().decode("ascii") if len(versions) == 1 else None
     names = check_dtb(board, dtb, draft=draft)
 
     return {
+        "kernel_release": release,
         "board": board, "platform": platform, "soc": soc, "model": v["PRODUCT_MODEL"],
         "lunch": choices, "compatible": names, "image_sha256": sha256(image).hexdigest(),
         "core_sha256": sha256(core).hexdigest(), "dtb_sha256": sha256(dtb).hexdigest(),
@@ -218,14 +226,40 @@ def inspect(root, platform=None, output=None, *, soc=None):
     return rows
 
 
+def write_catalog(root, rows, destination, language="en"):
+    """Build a local, self-contained view of the products that passed inspection."""
+    cards = []
+    for row in rows:
+        board = row["board"]
+        values = evaluate(root, board)
+        profile = PROFILES[board]
+        limits = {name: int(values[f"BOARD_{name.upper()}IMAGE_PARTITION_SIZE"]) / (1 << 20)
+                  for name in ("boot", "recovery", "system", "vendor", "cache")}
+        cards.append(dict(board=board, model=row["model"].removeprefix("Meizu "),
+                          soc=profile.soc, platform=profile.platform, width=profile.width,
+                          height=profile.height, density=profile.density, rotation=profile.rotation,
+                          controller=profile.emmc, limits=limits, kernel=row["core_sha256"],
+                          dtb=row["dtb_sha256"], release=row.get("kernel_release")))
+    encoded = json.dumps({"language": language, "boards": cards}, ensure_ascii=False, separators=(",", ":"))
+    # Never allow a product name to close the embedded JSON script tag.
+    template = Path(__file__).with_name("catalog.html.in").read_text(encoding="utf-8")
+    page = template.replace("@CATALOG@", encoded.replace("<", r"\u003c"))
+    with destination.open("x", encoding="utf-8") as file:
+        file.write(page)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", choices=sorted(PLATFORMS), help="Android boot platform")
     parser.add_argument("--soc", choices=CHIPSETS, help="exact chip, e.g. mt6750 or mt6755")
     parser.add_argument("--split", type=Path, help="write shared cores and DTBs into a new directory")
+    parser.add_argument("--html", type=Path, help="write a new offline comparison page")
+    parser.add_argument("--lang", choices=("en", "ru"), default="en", help="initial language of the page")
     args = parser.parse_args()
     try:
         rows = inspect(ROOT, args.family, args.split, soc=args.soc)
+        if args.html:
+            write_catalog(ROOT, rows, args.html, args.lang)
     except (OSError, KeyError, ValueError, zlib.error, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     print("BSP      SoC      Board    Kernel        Lunch")
