@@ -175,7 +175,8 @@ float remeizu_iio_convert_light(double raw, double offset, double scale, bool is
 float remeizu_iio_convert_proximity(double raw, double offset, double scale,
                                     double near_threshold, bool high_means_near,
                                     bool is_meters) {
-    double val = remeizu_iio_scale_sample(raw, offset, scale);
+    /* Compare raw near levels in ADC counts. Only a metric distance uses gain. */
+    double val = is_meters ? remeizu_iio_scale_sample(raw, offset, scale) : raw + offset;
     if (!isfinite(val)) {
         return REMEIZU_PROX_FAR_CM;
     }

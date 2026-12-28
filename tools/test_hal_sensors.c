@@ -147,6 +147,13 @@ static void test_iio_math_and_parsers(void) {
                   REMEIZU_PROX_FAR_CM, 1e-4f));
     assert(near_f(remeizu_iio_convert_proximity(40.0, 0.0, 1.0, 50.0, false, false),
                   REMEIZU_PROX_NEAR_CM, 1e-4f));
+    /* Raw near levels use ADC counts even when the chip exposes gain. */
+    assert(near_f(remeizu_iio_convert_proximity(60.0, 0.0, 6.4, 120.0, true, false),
+                  REMEIZU_PROX_FAR_CM, 1e-4f));
+    assert(near_f(remeizu_iio_convert_proximity(120.0, 0.0, 0.1, 120.0, true, false),
+                  REMEIZU_PROX_NEAR_CM, 1e-4f));
+    assert(near_f(remeizu_iio_convert_proximity(30.0, 0.0, 0.001, 0.0, true, true),
+                  3.0f, 1e-4f));
     assert(near_f(remeizu_iio_convert_proximity(0.03, 0.0, 1.0, 0.0, true, true), 3.0f, 1e-4f));
     assert(near_f(remeizu_iio_convert_proximity(-1.0, 0.0, 1.0, 0.0, true, true), 0.0f, 1e-4f));
     assert(near_f(remeizu_iio_convert_proximity(NAN, 0.0, 1.0, 50.0, true, false),
@@ -255,6 +262,8 @@ static void setup_fake_iio_tree(void) {
 
     /* Device 3: Corrupt/NaN sensor to verify non-finite rejection */
     mkfile(d3, "name", "corrupt_als\n");
+    /* An isolated X axis cannot produce an Android vector. */
+    mkfile(d3, "in_accel_x_raw", "20\n");
     mkfile(d3, "in_illuminance_input", "nan\n");
 }
 

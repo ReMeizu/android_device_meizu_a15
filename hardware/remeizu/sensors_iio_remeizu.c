@@ -543,6 +543,15 @@ static void add_iio_sensor(const char *iio_dir, const char *dev_name,
         return;
     }
 
+    /* Discovery sees channel names independently. Publish only complete samples. */
+    int channels = (cap == REMEIZU_IIO_CAP_ACCEL || cap == REMEIZU_IIO_CAP_GYRO ||
+                    cap == REMEIZU_IIO_CAP_MAGN) ? 3 : 1;
+    for (int i = 0; i < channels; ++i) {
+        if (!ent->ch_path[i][0] || access(ent->ch_path[i], R_OK) != 0) {
+            return;
+        }
+    }
+
     d->name = ent->name_buf;
     g_sensor_list[g_sensor_count] = *d;
     g_sensor_count++;
