@@ -11,17 +11,56 @@ import struct
 import subprocess
 import tempfile
 import zlib
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
-# The Android hardware name is the BSP interface, not the silicon identifier.
-PLATFORMS = {
-    "mt6735": {"mt6737m": ("m5c",), "mt6753": ("m2note", "m5s")},
-    "mt6755": {"mt6750": ("m3s", "m6", "m6t", "u10"), "mt6755": ("l681", "m681")},
-    "mt6797": {"mt6797": ("m95",)},
-}
-BOARDS = {board: (platform, soc)
-          for platform, socs in PLATFORMS.items()
-          for soc, members in socs.items() for board in members}
+
+class Profile(NamedTuple):
+    platform: str
+    soc: str
+    width: int
+    height: int
+    density: int
+    rotation: int
+    emmc: str
+    features: frozenset
+
+
+def read_profiles(path):
+    """Read the literal Make assignments without executing build code."""
+    profiles = {}
+    allowed = {"fingerprint", "gyro", "nfc", "nosdcard", "small_heap"}
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.partition("#")[0].strip()
+        if not line:
+            continue
+        match = re.fullmatch(r"REMEIZU_PROFILE_([a-z0-9_]+)\s*:=\s*(.+)", line)
+        if not match or len(match[2].split()) < 7:
+            raise ValueError(f"{path}:{number}: expected a literal board profile")
+        board = match[1]
+        if board in profiles:
+            raise ValueError(f"{path}:{number}: duplicate board {board}")
+        platform, soc, width, height, density, rotation, emmc, *flags = match[2].split()
+        if (not re.fullmatch(r"mt[0-9]{4}", platform)
+                or not re.fullmatch(r"mt[0-9]{4}[a-z]*", soc)
+                or not all(re.fullmatch(r"[1-9][0-9]{2,3}", n) for n in (width, height))
+                or density not in {"320", "480"} or rotation not in {"0", "180"}
+                or emmc not in {"11230000.mmc", "soc/11230000.mmc"}
+                or set(flags) - allowed or len(set(flags)) != len(flags)):
+            raise ValueError(f"{path}:{number}: invalid profile for {board}")
+        profiles[board] = Profile(platform, soc, int(width), int(height), int(density),
+                                  int(rotation), emmc, frozenset(flags))
+    if not profiles:
+        raise ValueError(f"{path}: empty board catalog")
+    return profiles
+
+
+PROFILES = read_profiles(ROOT / "common/boards.mk")
+BOARDS = {board: (p.platform, p.soc) for board, p in PROFILES.items()}
+PLATFORMS = {}
+for _board, (_platform, _soc) in BOARDS.items():
+    _chips = PLATFORMS.setdefault(_platform, {})
+    _chips[_soc] = (*_chips.get(_soc, ()), _board)
 
 # Only expand the project's own files. Do not resolve external Android products.
 MAKE = """
@@ -102,10 +141,23 @@ def check_board(root, board, *, draft=None):
     for key, value in expected.items():
         if v[key] != value:
             raise ValueError(f"{board}: unexpected {key} {v[key]}")
-    if (props.get("ro.vendor.remeizu.soc") != soc or
-            props.get("ro.vendor.remeizu.device") != board or
-            props.get("ro.sf.lcd_density") != v["TARGET_SCREEN_DENSITY"]):
-        raise ValueError(f"{board}: vendor properties do not match the board")
+    if draft is None:
+        p = PROFILES[board]
+        screen = tuple(int(v["TARGET_SCREEN_" + k]) for k in ("WIDTH", "HEIGHT", "DENSITY"))
+        if screen != (p.width, p.height, p.density):
+            raise ValueError(f"{board}: display geometry differs from the profile")
+        devices = re.findall(r"\bandroidboot\.boot_devices=(\S+)", v["BOARD_KERNEL_CMDLINE"])
+        if devices != [p.emmc]:
+            raise ValueError(f"{board}: wrong eMMC controller {devices}")
+        if (props.get("ro.sf.hwrotation", "0") != str(p.rotation)
+                or props.get("ro.surface_flinger.primary_display_orientation", "ORIENTATION_0")
+                != f"ORIENTATION_{p.rotation}"):
+            raise ValueError(f"{board}: conflicting software rotation")
+    for key, value in (("ro.vendor.remeizu.soc", soc), ("ro.vendor.remeizu.device", board),
+                       ("ro.sf.lcd_density", v["TARGET_SCREEN_DENSITY"])):
+        entries = [item for item in v["PRODUCT_VENDOR_PROPERTIES"].split() if item.startswith(key + "=")]
+        if entries != [key + "=" + value]:
+            raise ValueError(f"{board}: vendor properties do not match the board ({key})")
     if re.findall(r"\bandroidboot\.hardware=(\S+)", v["BOARD_KERNEL_CMDLINE"]) != [platform]:
         raise ValueError(f"{board}: unexpected boot platform")
     if v["BOARD_MKBOOTIMG_ARGS"].split() != [

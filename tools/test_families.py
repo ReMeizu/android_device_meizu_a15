@@ -15,6 +15,38 @@ def fdt(*args):
 
 
 class FamilyTests(unittest.TestCase):
+    def test_profile_catalog_rejects_bad_rows(self):
+        from families import read_profiles
+
+        good = "REMEIZU_PROFILE_unit := mt6755 mt6750 720 1280 320 0 11230000.mmc"
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "boards.mk"
+            path.write_text(good + " fingerprint\n")
+            self.assertEqual(read_profiles(path)["unit"].features, {"fingerprint"})
+            for bad in ("", good + "\n" + good, good + " gyro gyro", good + " mystery",
+                        good.replace(" 0 ", " 90 "), good.replace("320", "bad"),
+                        good.replace("11230000.mmc", "11240000.mmc"),
+                        good.replace("mt6750", "$(SOC)"), good.replace("1280 ", "")):
+                with self.subTest(row=bad), self.assertRaises(ValueError):
+                    path.write_text(bad)
+                    read_profiles(path)
+
+    def test_profile_coverage_and_display(self):
+        from families import PROFILES
+
+        self.assertEqual(set(PROFILES), {p.parent.name for p in ROOT.glob("*/AndroidProducts.mk")})
+        self.assertEqual(PROFILES["m2note"].soc, PROFILES["m5s"].soc)
+        self.assertEqual((PROFILES["m2note"].density, PROFILES["m5s"].density), (480, 320))
+        self.assertEqual((PROFILES["m6"].height, PROFILES["m6t"].height), (1280, 1440))
+        for board, profile in PROFILES.items():
+            with self.subTest(board=board):
+                values = evaluate(ROOT, board)
+                self.assertEqual(values["PRODUCT_AAPT_PREF_CONFIG"],
+                                 {320: "xhdpi", 480: "xxhdpi"}[profile.density])
+                self.assertEqual(values.get("PRODUCT_CHARACTERISTICS") == "nosdcard",
+                                 "nosdcard" in profile.features)
+
+
     def test_soc_is_distinct_from_boot_platform(self):
         low = {"m3s", "m6", "m6t", "u10"}
         high = {"l681", "m681"}

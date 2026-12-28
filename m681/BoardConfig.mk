@@ -1,16 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # BoardConfig for Meizu M3 Note (M681) (m681, MT6755, Mali-T860)
 
-TARGET_PREBUILT_KERNEL := device/meizu/prebuilt-kernel/Image.gz-dtb-m681
-BOARD_SECOND_OFFSET := 0x00e88000
-
-include device/meizu/common/platforms/mt6755.mk
 include device/meizu/common/BoardConfigCommon.mk
-
-# Display
-TARGET_SCREEN_WIDTH := 1080
-TARGET_SCREEN_HEIGHT := 1920
-TARGET_SCREEN_DENSITY := 480
 
 # Partition sizes
 BOARD_BOOTIMAGE_PARTITION_SIZE := 16777216

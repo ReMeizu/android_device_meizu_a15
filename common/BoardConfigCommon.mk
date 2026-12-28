@@ -23,18 +23,25 @@ TARGET_BOOTLOADER_BOARD_NAME := remeizu_mainline618
 # Kernel (prebuilt compact Linux 6.18 Image.gz + appended Meizu DTB)
 TARGET_KERNEL_ARCH := arm64
 TARGET_KERNEL_VERSION := 6.18
-# The board supplies its second-stage offset and includes its platform first.
+# Draft profiles are defined only by their external board files.
+include device/meizu/common/boards.mk
+REMEIZU_TARGET := $(or $(REMEIZU_PROFILE_$(TARGET_DEVICE)),$(REMEIZU_DRAFT_$(TARGET_DEVICE)))
+ifneq ($(REMEIZU_TARGET),)
+TARGET_PREBUILT_KERNEL := device/meizu/prebuilt-kernel/Image.gz-dtb-$(TARGET_DEVICE)
+include device/meizu/common/platforms/$(word 1,$(REMEIZU_TARGET)).mk
+TARGET_SCREEN_WIDTH := $(word 3,$(REMEIZU_TARGET))
+TARGET_SCREEN_HEIGHT := $(word 4,$(REMEIZU_TARGET))
+TARGET_SCREEN_DENSITY := $(word 5,$(REMEIZU_TARGET))
+REMEIZU_BOOT_DEVICE := $(word 7,$(REMEIZU_TARGET))
+endif
+
 BOARD_MKBOOTIMG_ARGS := --kernel_offset $(BOARD_KERNEL_OFFSET) --ramdisk_offset $(BOARD_RAMDISK_OFFSET) --second_offset $(BOARD_SECOND_OFFSET) --tags_offset $(BOARD_TAGS_OFFSET)
 BOARD_KERNEL_PAGESIZE := 2048
 BOARD_FLASH_BLOCK_SIZE := 131072
 BOARD_USES_RECOVERY_AS_BOOT := false
 
-# Android creates global by-name links only for the boot controller.
-# The Linux 6.18 DTBs place eMMC either under /soc or at the root.
-ifneq ($(filter l681 m681 m2note m5c m5s,$(TARGET_DEVICE)),)
-BOARD_KERNEL_CMDLINE += androidboot.boot_devices=soc/11230000.mmc
-else ifneq ($(filter m3s m6 m6t u10 m95,$(TARGET_DEVICE)),)
-BOARD_KERNEL_CMDLINE += androidboot.boot_devices=11230000.mmc
+ifneq ($(REMEIZU_TARGET),)
+BOARD_KERNEL_CMDLINE += androidboot.boot_devices=$(REMEIZU_BOOT_DEVICE)
 endif
 
 # Partitions
