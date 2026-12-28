@@ -61,9 +61,18 @@ def split_image(data):
     return data[:-len(dtb)], dtb
 
 
-def check_dtb(board, dtb):
-    """Match both identifiers, including MX6's device tree alias."""
-    _, soc = BOARDS[board]
+def hardware_profile(board, *, draft=None):
+    """Allow a known platform/SoC pair for an isolated, unlisted product."""
+    if draft is None:
+        return BOARDS[board]
+    if board in BOARDS or not re.fullmatch(r"[a-z0-9_]+", board) or draft not in BOARDS.values():
+        raise ValueError(f"{board}: invalid draft profile {draft!r}")
+    return draft
+
+
+def check_dtb(board, dtb, *, draft=None):
+    """Match the exact board and its accepted silicon or platform identifier."""
+    platform, soc = hardware_profile(board, draft=draft)
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "board.dtb"
         path.write_bytes(dtb)
@@ -74,8 +83,8 @@ def check_dtb(board, dtb):
     return names
 
 
-def check_board(root, board):
-    platform, soc = BOARDS[board]
+def check_board(root, board, *, draft=None):
+    platform, soc = hardware_profile(board, draft=draft)
     v = evaluate(root, board)
     props = dict(x.split("=", 1) for x in v["PRODUCT_VENDOR_PROPERTIES"].split())
     kernel = f"prebuilt-kernel/Image.gz-dtb-{board}"
@@ -111,7 +120,7 @@ def check_board(root, board):
 
     image = (root / kernel).read_bytes()
     core, dtb = split_image(image)
-    names = check_dtb(board, dtb)
+    names = check_dtb(board, dtb, draft=draft)
 
     return {
         "board": board, "platform": platform, "soc": soc, "model": v["PRODUCT_MODEL"],

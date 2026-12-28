@@ -56,6 +56,23 @@ class ImageChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_boot("m681", image, b"m", arg)
 
+    def test_isolated_probe_cannot_change_catalog_or_relabel_an_active_board(self):
+        from families import BOARDS, select_boards
+
+        original = dict(BOARDS)
+        profile = ("mt6755", "mt6755")
+        image = boot(b"test")
+        parsed = parse_boot("m5note", image, "androidboot.hardware=mt6755", draft=profile)
+        self.assertEqual(parsed.kernel, b"test")
+        self.assertNotIn("m5note", select_boards(soc="mt6755"))
+        with self.assertRaises(KeyError):
+            parse_boot("m5note", image, "")
+        for name, pair in [("m681", profile), ("../m5note", profile),
+                           ("m5note", ("mt6755", "mt6753"))]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                parse_boot(name, image, "", draft=pair)
+        self.assertEqual(BOARDS, original)
+
     def test_header_parser_preserves_extended_arguments_and_optional_second(self):
         image = boot(b"kernel")
         image[64:576] = b"p" * 511 + b" "

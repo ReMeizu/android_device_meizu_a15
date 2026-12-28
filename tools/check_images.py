@@ -10,7 +10,7 @@ import sys
 import tempfile
 from typing import NamedTuple
 
-from families import BOARDS, ROOT, check_board, evaluate
+from families import BOARDS, ROOT, check_board, evaluate, hardware_profile
 
 
 def image_size(path):
@@ -47,12 +47,12 @@ class BootImage(NamedTuple):
     cmdline: str
 
 
-def parse_boot(board, data, cmdline, *, expected_kernel=None, probe_size=None):
+def parse_boot(board, data, cmdline, *, expected_kernel=None, probe_size=None, draft=None):
     """Validate the legacy boot or recovery header before exposing the kernel."""
     if len(data) < 2048 or data[:8] != b"ANDROID!":
         raise ValueError(f"{board}: missing ANDROID! boot header")
     k, ka, rd, ra, sec, sa, ta, page, version = struct.unpack_from("<9I", data, 8)
-    low = BOARDS[board][0] == "mt6735"
+    low = hardware_profile(board, draft=draft)[0] == "mt6735"
     expected = (0x40080000, 0x44000000 if low else 0x45000000,
                 0x4e000000 if low else 0x44000000, 2048, 0)
     if (ka, ra, ta, page, version) != expected:
@@ -95,25 +95,37 @@ def check_product(board, product):
         print(board, part, size, "/", limit, "bytes")
 
 
-def probes(mkbootimg, scratch):
+def probe_board(root, board, mkbootimg, scratch=None, *, draft=None):
+    """Pack a disposable image and check the same geometry used for product builds."""
+    row, core, dtb = check_board(root, board, draft=draft)
+    if core is None or dtb is None:
+        return None
+    v = evaluate(root, board)
+    kernel = root / Path(v["TARGET_PREBUILT_KERNEL"]).relative_to("device/meizu")
     with tempfile.TemporaryDirectory(dir=scratch) as out:
-        # Non-empty disposable payloads exercise both addresses in mkbootimg.
         sentinel = Path(out) / "address-probe"
         sentinel.write_bytes(b"header test only\n")
-        for board in BOARDS:
-            _, core, dtb = check_board(ROOT, board)
-            v = evaluate(ROOT, board)
-            kernel = ROOT / Path(v["TARGET_PREBUILT_KERNEL"]).relative_to("device/meizu")
-            image = Path(out) / "probe.img"
-            subprocess.run([sys.executable, "-B", mkbootimg, "--header_version", "0",
-                            "--kernel", kernel, "--ramdisk", sentinel, "--second", sentinel,
-                            "--base", v["BOARD_KERNEL_BASE"],
-                            "--pagesize", v["BOARD_KERNEL_PAGESIZE"],
-                            "--cmdline", v["BOARD_KERNEL_CMDLINE"],
-                            *shlex.split(v["BOARD_MKBOOTIMG_ARGS"]), "--output", image],
-                           check=True)
-            verify_boot(board, image.read_bytes(), core + dtb, v["BOARD_KERNEL_CMDLINE"],
-                        sentinel.stat().st_size)
+        image = Path(out) / "probe.img"
+        subprocess.run([sys.executable, "-B", mkbootimg, "--header_version", "0",
+                        "--kernel", kernel, "--ramdisk", sentinel, "--second", sentinel,
+                        "--base", v["BOARD_KERNEL_BASE"],
+                        "--pagesize", v["BOARD_KERNEL_PAGESIZE"],
+                        "--cmdline", v["BOARD_KERNEL_CMDLINE"],
+                        *shlex.split(v["BOARD_MKBOOTIMG_ARGS"]), "--output", image],
+                       check=True)
+        size = image.stat().st_size
+        if size > min(int(v[f"BOARD_{part}IMAGE_PARTITION_SIZE"]) for part in ("BOOT", "RECOVERY")):
+            raise ValueError(f"{board}: probe exceeds boot or recovery budget")
+        parse_boot(board, image.read_bytes(), v["BOARD_KERNEL_CMDLINE"],
+                   expected_kernel=core + dtb, probe_size=sentinel.stat().st_size, draft=draft)
+        return dict(row, header_probe_bytes=size)
+
+
+def probes(mkbootimg, scratch):
+    for board in BOARDS:
+        if probe_board(ROOT, board, mkbootimg, scratch) is None:
+            print(board, "skipped (bringup board pending prebuilt kernel)")
+        else:
             print(board, "header probe and kernel+DTB OK")
 
 
