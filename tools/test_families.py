@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from families import BOARDS, MAKE, ROOT, check_board, check_dtb, evaluate, inspect, split_image
+from families import BOARDS, MAKE, ROOT, check_board, check_dtb, evaluate, inspect, select_boards, split_image
 
 
 def fdt(*args):
@@ -15,6 +15,27 @@ def fdt(*args):
 
 
 class FamilyTests(unittest.TestCase):
+    def test_soc_is_distinct_from_boot_platform(self):
+        low = {"m3s", "m6", "m6t", "u10"}
+        high = {"l681", "m681"}
+        self.assertEqual(set(select_boards("mt6755")), low | high)
+        self.assertEqual(set(select_boards(soc="mt6750")), low)
+        self.assertEqual(set(select_boards("mt6755", "mt6755")), high)
+        self.assertNotIn("m5note", select_boards())
+        with self.assertRaises(ValueError):
+            select_boards("mt6735", "mt6750")
+        for board in low | high:
+            with self.subTest(board=board):
+                values = evaluate(ROOT, board)
+                props = values["PRODUCT_VENDOR_PROPERTIES"].split()
+                for key, value in (("ro.vendor.remeizu.device", board),
+                                   ("ro.vendor.remeizu.soc", BOARDS[board][1]),
+                                   ("ro.sf.lcd_density", values["TARGET_SCREEN_DENSITY"])):
+                    self.assertEqual([x for x in props if x.startswith(key + "=")], [key + "=" + value])
+                self.assertEqual(values["PRODUCT_AAPT_PREF_CONFIG"],
+                                 "xhdpi" if board in low else "xxhdpi")
+
+
     @patch("families.MAKE", "TARGET_COPY_OUT_RAMDISK := ramdisk\n" + MAKE)
     def test_init_config_paths(self):
         for board in BOARDS:

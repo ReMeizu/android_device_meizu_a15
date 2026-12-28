@@ -120,14 +120,24 @@ def check_board(root, board):
     }, core, dtb
 
 
-def inspect(root, platform=None, output=None):
+CHIPSETS = tuple(sorted({soc for _, soc in BOARDS.values()}))
+
+
+def select_boards(platform=None, soc=None):
+    """Match the boot platform and the silicon ID independently."""
+    selected = [board for board, (bsp, chip) in BOARDS.items()
+                if platform in (None, "all", bsp) and soc in (None, chip)]
+    if not selected:
+        raise ValueError(f"No products for boot platform {platform!r} and SoC {soc!r}")
+    return selected
+
+
+def inspect(root, platform=None, output=None, *, soc=None):
     discovered = {f.parent.name for f in root.glob("*/AndroidProducts.mk")}
     if discovered != set(BOARDS):
         raise ValueError(f"unmatched products: {sorted(discovered ^ set(BOARDS))}")
     rows, cores, dtbs = [], {}, {}
-    for board, (family, _) in BOARDS.items():
-        if platform and platform != family:
-            continue
+    for board in select_boards(platform, soc):
         row, core, dtb = check_board(root, board)
         rows.append(row)
         cores[row["core_sha256"]] = core
@@ -150,10 +160,11 @@ def inspect(root, platform=None, output=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", choices=sorted(PLATFORMS), help="Android boot platform")
+    parser.add_argument("--soc", choices=CHIPSETS, help="exact chip, e.g. mt6750 or mt6755")
     parser.add_argument("--split", type=Path, help="write shared cores and DTBs into a new directory")
     args = parser.parse_args()
     try:
-        rows = inspect(ROOT, args.family, args.split)
+        rows = inspect(ROOT, args.family, args.split, soc=args.soc)
     except (OSError, KeyError, ValueError, zlib.error, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     print("BSP      SoC      Board    Kernel        Lunch")

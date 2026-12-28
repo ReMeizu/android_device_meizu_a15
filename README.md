@@ -12,6 +12,14 @@ offset and kernel with an appended device tree (DTB).
 > test hardware without personal data. Boot and peripherals require
 > separate validation on every board.
 
+## Select by chipset
+
+The `mt6755` Android boot platform covers both MT6750 and MT6755 phones.
+Use `python3 tools/families.py --soc mt6750` for M3s, U10, M6 and M6T.
+Use `--soc mt6755` for the MT6755 products, or `--family mt6755` for both
+sets. The [product rules](common/products) share density and vendor
+properties. Each board retains its own DTB, display rotation and partitions.
+
 ## Board profiles
 
 Platform is the Android boot identifier (`androidboot.hardware`).

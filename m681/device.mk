@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Device configuration for Meizu M3 Note (M681) (m681)
 
-$(call inherit-product, device/meizu/common/device-common.mk)
-
-PRODUCT_AAPT_PREF_CONFIG := xxhdpi
-
-PRODUCT_VENDOR_PROPERTIES += \
-    ro.sf.lcd_density=480 \
-    ro.vendor.remeizu.device=m681 \
-    ro.vendor.remeizu.soc=mt6755
+REMEIZU_MT675X_BOARD := m681
+REMEIZU_MT675X_ROTATION := 0
+REMEIZU_MT675X_SOC := mt6755
+include device/meizu/common/products/mt675x.mk
