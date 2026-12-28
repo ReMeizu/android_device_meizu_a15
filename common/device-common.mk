@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Common product config for ReMeizu Android 15 (LineageOS 22.2) on Linux 6.18
 
+PRODUCT_AAPT_CONFIG := normal
 PRODUCT_SHIPPING_API_LEVEL := 34
 PRODUCT_ENFORCE_VINTF_MANIFEST := true
 PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := false

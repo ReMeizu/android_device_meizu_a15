@@ -6,7 +6,4 @@ $(call inherit-product, device/meizu/m95/device.mk)
 
 PRODUCT_NAME := lineage_m95
 PRODUCT_DEVICE := m95
-PRODUCT_MANUFACTURER := Meizu
-PRODUCT_BRAND := Meizu
 PRODUCT_MODEL := Meizu MX6
-PRODUCT_GMS_CLIENTID_BASE := android-meizu

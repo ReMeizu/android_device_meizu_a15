@@ -61,6 +61,19 @@ def split_image(data):
     return data[:-len(dtb)], dtb
 
 
+def check_dtb(board, dtb):
+    """Match both identifiers, including MX6's device tree alias."""
+    _, soc = BOARDS[board]
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "board.dtb"
+        path.write_bytes(dtb)
+        names = subprocess.check_output(["fdtget", path, "/", "compatible"], text=True).split()
+    alias = "mx6" if board == "m95" else board
+    if names != [f"meizu,{alias}", f"mediatek,{soc}"]:
+        raise ValueError(f"{board}: incompatible DTB {names}")
+    return names
+
+
 def check_board(root, board):
     platform, soc = BOARDS[board]
     v = evaluate(root, board)
@@ -98,13 +111,7 @@ def check_board(root, board):
 
     image = (root / kernel).read_bytes()
     core, dtb = split_image(image)
-    with tempfile.TemporaryDirectory() as work:
-        path = Path(work) / "board.dtb"
-        path.write_bytes(dtb)
-        names = subprocess.check_output(["fdtget", path, "/", "compatible"], text=True).split()
-    alias = "mx6" if board == "m95" else board
-    if names != [f"meizu,{alias}", f"mediatek,{soc}"]:
-        raise ValueError(f"{board}: incompatible DTB {names}")
+    names = check_dtb(board, dtb)
 
     return {
         "board": board, "platform": platform, "soc": soc, "model": v["PRODUCT_MODEL"],

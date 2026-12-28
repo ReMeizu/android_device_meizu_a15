@@ -3,7 +3,6 @@
 
 $(call inherit-product, device/meizu/common/device-common.mk)
 
-PRODUCT_AAPT_CONFIG := normal
 PRODUCT_AAPT_PREF_CONFIG := xhdpi
 
 PRODUCT_VENDOR_PROPERTIES += \

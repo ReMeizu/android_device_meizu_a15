@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from families import BOARDS, MAKE, ROOT, check_board, evaluate, inspect, split_image
+from families import BOARDS, MAKE, ROOT, check_board, check_dtb, evaluate, inspect, split_image
 
 
 def fdt(*args):
@@ -37,6 +37,27 @@ class FamilyTests(unittest.TestCase):
             (self.root / board).symlink_to(ROOT / board, target_is_directory=True)
         self.kernels = self.root / "prebuilt-kernel"
         self.kernels.mkdir()
+
+    def test_product_defaults_and_display_bucket(self):
+        for board in BOARDS:
+            with self.subTest(board=board):
+                values = evaluate(ROOT, board)
+                self.assertEqual(values["PRODUCT_MANUFACTURER"], "Meizu")
+                self.assertEqual(values["PRODUCT_BRAND"], "Meizu")
+                self.assertEqual(values["PRODUCT_GMS_CLIENTID_BASE"], "android-meizu")
+                self.assertEqual(values["PRODUCT_AAPT_CONFIG"], "normal")
+                bucket = {"320": "xhdpi", "480": "xxhdpi"}[values["TARGET_SCREEN_DENSITY"]]
+                self.assertEqual(values["PRODUCT_AAPT_PREF_CONFIG"], bucket)
+
+    def test_sibling_device_trees_are_not_interchangeable(self):
+        for board, sibling in (("m681", "l681"), ("m3s", "u10"), ("m6", "m6t"),
+                               ("m2note", "m5s")):
+            with self.subTest(board=board):
+                image = ROOT / "prebuilt-kernel" / ("Image.gz-dtb-" + board)
+                _, dtb = split_image(image.read_bytes())
+                check_dtb(board, dtb)
+                with self.assertRaisesRegex(ValueError, "incompatible DTB"):
+                    check_dtb(sibling, dtb)
 
     def test_legacy_load_addresses(self):
         for board, (family, _) in BOARDS.items():

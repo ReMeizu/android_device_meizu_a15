@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 
 from families import BOARDS, ROOT, check_board, evaluate
 
@@ -40,26 +41,43 @@ def image_size(path):
         return count * block
 
 
-def verify_boot(board, data, kernel, cmdline, probe_size=None):
+class BootImage(NamedTuple):
+    kernel: bytes
+    ramdisk_size: int
+    cmdline: str
+
+
+def parse_boot(board, data, cmdline, *, expected_kernel=None, probe_size=None):
+    """Validate the legacy boot or recovery header before exposing the kernel."""
     if len(data) < 2048 or data[:8] != b"ANDROID!":
-        raise ValueError(f"{board}: missing boot header")
+        raise ValueError(f"{board}: missing ANDROID! boot header")
     k, ka, rd, ra, sec, sa, ta, page, version = struct.unpack_from("<9I", data, 8)
     low = BOARDS[board][0] == "mt6735"
     expected = (0x40080000, 0x44000000 if low else 0x45000000,
                 0x4e000000 if low else 0x44000000, 2048, 0)
-    if ((ka, ra, ta, page, version) != expected or
-            sa not in ((0x40f00000,) if sec else (0, 0x40f00000))):
-        raise ValueError(f"{board}: boot layout mismatch")
+    if (ka, ra, ta, page, version) != expected:
+        raise ValueError(f"{board}: boot header addresses/page mismatch")
+    if sa not in ((0x40f00000,) if sec else (0, 0x40f00000)):
+        raise ValueError(f"{board}: invalid second_addr {hex(sa)}")
     if probe_size is not None and (sec, rd) != (probe_size, probe_size):
         raise ValueError(f"{board}: incorrect probe sizes")
     needed = page + sum((n + page - 1) // page * page for n in (k, rd, sec))
-    if not rd or needed > len(data) or data[page:page+k] != kernel:
-        raise ValueError(f"{board}: truncated image or wrong kernel/DTB")
-    args = (data[64:576] + data[608:1632]).split(b"\0", 1)[0].decode().split()
+    if not k or not rd or needed > len(data):
+        raise ValueError(f"{board}: truncated boot image or empty kernel/ramdisk")
+    kernel = data[page:page+k]
+    if expected_kernel is not None and kernel != expected_kernel:
+        raise ValueError(f"{board}: wrong kernel/DTB")
+    actual = (data[64:576] + data[608:1632]).split(b"\0", 1)[0].decode()
+    args = actual.split()
     for arg in cmdline.split():
         key = arg.split("=", 1)[0]
         if [x for x in args if x.split("=", 1)[0] == key] != [arg]:
-            raise ValueError(f"{board}: missing or conflicting {key}")
+            raise ValueError(f"{board}: boot cmdline missing or conflicting {arg!r}")
+    return BootImage(kernel, rd, actual)
+
+
+def verify_boot(board, data, kernel, cmdline, probe_size=None):
+    parse_boot(board, data, cmdline, expected_kernel=kernel, probe_size=probe_size)
 
 
 def check_product(board, product):

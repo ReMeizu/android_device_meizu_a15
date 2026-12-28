@@ -5,7 +5,7 @@ import struct
 import tempfile
 import unittest
 
-from check_images import image_size, verify_boot, check_product
+from check_images import check_product, image_size, parse_boot, verify_boot
 
 
 def sparse(blocks):
@@ -55,6 +55,30 @@ class ImageChecks(unittest.TestCase):
         for image in (boot(b"l"), boot(b"m")[:-1], boot(b"m", arg + " " + arg)):
             with self.assertRaises(ValueError):
                 verify_boot("m681", image, b"m", arg)
+
+    def test_header_parser_preserves_extended_arguments_and_optional_second(self):
+        image = boot(b"kernel")
+        image[64:576] = b"p" * 511 + b" "
+        extra = b"androidboot.hardware=mt6755"
+        image[608:608+len(extra)] = extra
+        struct.pack_into("<II", image, 24, 4, 0x40f00000)
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            parse_boot("m681", image, extra.decode())
+        image.extend(bytes(2048))
+        parsed = parse_boot("m681", image, extra.decode(), probe_size=4)
+        self.assertEqual(parsed.kernel, b"kernel")
+        self.assertEqual(parsed.ramdisk_size, 4)
+        self.assertEqual(parsed.cmdline.split()[-1], extra.decode())
+        with self.assertRaisesRegex(ValueError, "probe sizes"):
+            parse_boot("m681", image, extra.decode(), probe_size=5)
+
+    def test_header_parser_rejects_bad_geometry_before_exposing_payload(self):
+        for offset, value in ((8, 0), (12, 0), (16, 0), (20, 0), (28, 1),
+                              (32, 0), (36, 0), (36, 4096), (40, 1)):
+            image = boot(b"k")
+            struct.pack_into("<I", image, offset, value)
+            with self.subTest(offset=offset, value=value), self.assertRaises(ValueError):
+                parse_boot("m681", image, "")
 
 
 if __name__ == "__main__":
